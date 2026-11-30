@@ -1367,14 +1367,18 @@ static BOOL is_dll_native_subsystem( LDR_DATA_TABLE_ENTRY *mod, const IMAGE_NT_H
  *
  * Allocate memory for TLS vector or index with an extra data.
  */
-static void *alloc_tls_memory( BOOL vector, ULONG_PTR size )
+static void *alloc_tls_memory( BOOL vector, SIZE_T size, ULONG characteristics )
 {
-    ULONG_PTR *ptr;
+    ULONG alignment = (characteristics & IMAGE_SCN_ALIGN_MASK) >> 20;
+    ULONG_PTR *ptr, *base, mask = 0;
 
-    if (!(ptr = RtlAllocateHeap( GetProcessHeap(), vector ? HEAP_ZERO_MEMORY : 0, size + sizeof(void *) * 2 ))) return NULL;
-    ptr += 2;
-    if (vector) ptr[-2] = size / sizeof(void *);
-    else        ptr[-2] = ptr[-1] = 0;
+    if (!vector && alignment) mask = ((ULONG_PTR)1 << (alignment - 1)) - 1;
+    if (size > ~(SIZE_T)0 - sizeof(void *) * 2 - mask) return NULL;
+    if (!(base = RtlAllocateHeap( GetProcessHeap(), vector ? HEAP_ZERO_MEMORY : 0,
+                                  size + sizeof(void *) * 2 + mask ))) return NULL;
+    ptr = (ULONG_PTR *)(((ULONG_PTR)(base + 2) + mask) & ~mask);
+    ptr[-2] = vector ? size / sizeof(void *) : 0;
+    ptr[-1] = vector ? 0 : (ULONG_PTR)base;
     return ptr;
 }
 
@@ -1386,8 +1390,10 @@ static void *alloc_tls_memory( BOOL vector, ULONG_PTR size )
  */
 static void free_tls_memory( void *ptr )
 {
+    ULONG_PTR *base = ptr;
+
     if (!ptr) return;
-    RtlFreeHeap( GetProcessHeap(), 0, (void **)ptr - 2 );
+    RtlFreeHeap( GetProcessHeap(), 0, base[-1] ? (void *)base[-1] : base - 2 );
 }
 
 
@@ -1409,6 +1415,7 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
         return FALSE;
 
     size = dir->EndAddressOfRawData - dir->StartAddressOfRawData;
+    if ((SIZE_T)size + dir->SizeOfZeroFill < size) return FALSE;
     if (!size && !dir->SizeOfZeroFill && !dir->AddressOfCallBacks) return FALSE;
 
     for (i = 0; i < tls_module_count; i++)
@@ -1457,13 +1464,14 @@ static BOOL alloc_tls_slot( LDR_DATA_TABLE_ENTRY *mod )
 
         t->ThreadData[j].Flags = 0;
 
-        if (!(new_ptr = alloc_tls_memory( FALSE, size + dir->SizeOfZeroFill ))) return FALSE;
+        if (!(new_ptr = alloc_tls_memory( FALSE, (SIZE_T)size + dir->SizeOfZeroFill, dir->Characteristics )))
+            return FALSE;
         memcpy( new_ptr, (void *)dir->StartAddressOfRawData, size );
         memset( (char *)new_ptr + size, 0, dir->SizeOfZeroFill );
 
         if (t->OperationType == ProcessTlsReplaceVector)
         {
-            vector = alloc_tls_memory( TRUE, tls_module_count * sizeof(*vector) );
+            vector = alloc_tls_memory( TRUE, tls_module_count * sizeof(*vector), 0 );
             if (!vector) return FALSE;
             t->ThreadData[j].TlsVector = vector;
             vector[i] = new_ptr;
@@ -1696,7 +1704,7 @@ static NTSTATUS alloc_thread_tls(void)
     void **pointers;
     UINT i, size;
 
-    if (!(pointers = alloc_tls_memory( TRUE, tls_module_count * sizeof(*pointers) )))
+    if (!(pointers = alloc_tls_memory( TRUE, tls_module_count * sizeof(*pointers), 0 )))
         return STATUS_NO_MEMORY;
 
     for (i = 0; i < tls_module_count; i++)
@@ -1707,7 +1715,8 @@ static NTSTATUS alloc_thread_tls(void)
         size = dir->EndAddressOfRawData - dir->StartAddressOfRawData;
         if (!size && !dir->SizeOfZeroFill) continue;
 
-        if (!(pointers[i] = alloc_tls_memory( FALSE, size + dir->SizeOfZeroFill )))
+        if ((SIZE_T)size + dir->SizeOfZeroFill < size ||
+            !(pointers[i] = alloc_tls_memory( FALSE, (SIZE_T)size + dir->SizeOfZeroFill, dir->Characteristics )))
         {
             while (i) free_tls_memory( pointers[--i] );
             free_tls_memory( pointers );

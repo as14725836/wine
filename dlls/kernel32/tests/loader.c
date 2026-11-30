@@ -2110,6 +2110,49 @@ static DWORD WINAPI tls_thread_fn(void* tlsidx_v)
     return 0;
 }
 
+struct tls_alignment_test
+{
+    DWORD index;
+    ULONG alignment;
+    const char *template;
+    SIZE_T data_size;
+    SIZE_T zero_size;
+    BOOL check_alignment;
+};
+
+static char *check_tls_alignment( const struct tls_alignment_test *test )
+{
+    char **vector = NtCurrentTeb()->ThreadLocalStoragePointer;
+    char *data;
+    SIZE_T i;
+
+    ok( !!vector, "TLS vector is NULL\n" );
+    if (!vector) return NULL;
+    data = vector[test->index];
+    ok( !!data, "TLS data is NULL for index %lu\n", test->index );
+    if (!data) return NULL;
+    if (test->check_alignment)
+        ok( !((ULONG_PTR)data & (test->alignment - 1)), "TLS data %p is not aligned to %lu bytes\n",
+            data, test->alignment );
+    ok( !memcmp( data, test->template, test->data_size ), "TLS template differs\n" );
+    for (i = 0; i < test->zero_size; i++)
+        ok( !data[test->data_size + i], "TLS zero-fill byte %Iu is %#x\n",
+            i, (unsigned char)data[test->data_size + i] );
+    return data;
+}
+
+static DWORD WINAPI tls_alignment_thread( void *arg )
+{
+    const struct tls_alignment_test *test = arg;
+    char *data;
+
+    winetest_push_context( "new thread, alignment %lu, raw size %Iu", test->alignment, test->data_size );
+    data = check_tls_alignment( test );
+    if (data) data[0] = 't';
+    winetest_pop_context();
+    return 0;
+}
+
 static void test_import_resolution(void)
 {
     WCHAR temp_path[MAX_PATH];
@@ -2147,7 +2190,26 @@ static void test_import_resolution(void)
     IMAGE_NT_HEADERS nt, *pnt;
     IMAGE_SECTION_HEADER section;
     SECTION_IMAGE_INFORMATION image;
-    int test, tls_index_save, nb_rel;
+    unsigned int test;
+    int tls_index_save, nb_rel;
+    DWORD version = GetVersion();
+    /* Exclude pre-Win8 versions from the new alignment assertions. */
+    BOOL check_alignment = LOBYTE(LOWORD(version)) > 6 ||
+                           (LOBYTE(LOWORD(version)) == 6 && HIBYTE(LOWORD(version)) >= 2);
+    static const struct
+    {
+        ULONG characteristics;
+        ULONG alignment;
+        BOOL zero_only;
+    } tls_tests[] =
+    {
+        { 0,                          1, FALSE },
+        { IMAGE_SCN_ALIGN_4BYTES,      4, FALSE },
+        { IMAGE_SCN_ALIGN_16BYTES,    16, FALSE },
+        { IMAGE_SCN_ALIGN_1024BYTES, 1024, FALSE },
+        { IMAGE_SCN_ALIGN_8192BYTES, 8192, FALSE },
+        { IMAGE_SCN_ALIGN_1024BYTES, 1024, TRUE },
+    };
 #if defined(__i386__)
     static const UCHAR tls_init_code[] = {
         0xE8, 0x00, 0x00, 0x00, 0x00, /* call 1f */
@@ -2178,7 +2240,8 @@ static void test_import_resolution(void)
     static const UCHAR entry_point_code[] = { 0x00 };
 #endif
 
-    for (test = 0; test < 10; test++)
+    if (!check_alignment) win_skip( "Skipping TLS alignment assertions on older Windows versions.\n" );
+    for (test = 0; test < 10 + ARRAY_SIZE(tls_tests); test++)
     {
 #define DATA_RVA(ptr) (page_size + ((char *)(ptr) - (char *)&data))
 #ifdef _WIN64
@@ -2230,6 +2293,12 @@ static void test_import_resolution(void)
         strcpy( data.tls_data, "hello world" );
         data.tls_index = 9999;
         data.tls_index_hi = 9999;
+        if (test >= 10)
+        {
+            data.tls.Characteristics = tls_tests[test - 10].characteristics;
+            data.tls.SizeOfZeroFill = 13;
+            if (tls_tests[test - 10].zero_only) data.tls.EndAddressOfRawData = data.tls.StartAddressOfRawData;
+        }
 
         if (test == 3 && sizeof(tls_init_code) > 1)
         {
@@ -2296,6 +2365,54 @@ static void test_import_resolution(void)
             check_tls_index(mod, ptr->tls_index != 9999);
             FreeLibrary( mod );
             break;
+        case 10:  /* default TLS alignment */
+        case 11:  /* explicit TLS alignment */
+        case 12:
+        case 13:
+        case 14:
+        case 15:  /* zero-fill-only TLS */
+        {
+            struct tls_alignment_test tls_test;
+            HANDLE thread;
+            DWORD ret;
+
+            mod = LoadLibraryW( dll_name );
+            ok( !!mod, "LoadLibrary failed, error %lu\n", GetLastError() );
+            if (!mod) break;
+            ptr = (struct imports *)((char *)mod + page_size);
+            ok( ptr->tls_index >= 0 && ptr->tls_index < 32, "Wrong TLS index %d\n", ptr->tls_index );
+            ok( !ptr->tls_index_hi, "TLS index high half is %d\n", ptr->tls_index_hi );
+            if (ptr->tls_index < 0 || ptr->tls_index >= 32 || ptr->tls_index_hi)
+            {
+                FreeLibrary( mod );
+                break;
+            }
+            tls_test.index = ptr->tls_index;
+            tls_test.alignment = tls_tests[test - 10].alignment;
+            tls_test.template = data.tls_data;
+            tls_test.data_size = data.tls.EndAddressOfRawData - data.tls.StartAddressOfRawData;
+            tls_test.zero_size = data.tls.SizeOfZeroFill;
+            tls_test.check_alignment = check_alignment;
+            winetest_push_context( "existing thread" );
+            str = check_tls_alignment( &tls_test );
+            winetest_pop_context();
+            if (str) str[0] = 'm';
+
+            winetest_push_context( "new thread" );
+            thread = CreateThread( NULL, 0, tls_alignment_thread, &tls_test, 0, NULL );
+            ok( !!thread, "CreateThread failed, error %lu\n", GetLastError() );
+            if (thread)
+            {
+                ret = WaitForSingleObject( thread, INFINITE );
+                ok( ret == WAIT_OBJECT_0, "WaitForSingleObject returned %#lx\n", ret );
+                CloseHandle( thread );
+            }
+            winetest_pop_context();
+            if (str) ok( str[0] == 'm', "Main thread TLS was modified to %#x\n", (unsigned char)str[0] );
+            check_tls_index( mod, TRUE );
+            FreeLibrary( mod );
+            break;
+        }
         case 7:
         case 1:  /* load with DONT_RESOLVE_DLL_REFERENCES doesn't resolve imports */
             if (test == 7)
