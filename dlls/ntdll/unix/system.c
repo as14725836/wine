@@ -56,6 +56,9 @@
 #ifdef HAVE_SYS_RESOURCE_H
 # include <sys/resource.h>
 #endif
+#ifdef HAVE_SCHED_SETAFFINITY
+# include <sched.h>
+#endif
 #ifdef HAVE_SYS_AUXV_H
 # include <sys/auxv.h>
 #endif
@@ -863,7 +866,40 @@ void fill_cpu_override(void)
     char *s;
 
     if (!env_override)
+    {
+#ifdef HAVE_SCHED_SETAFFINITY
+        const unsigned int mask_bits = sizeof(ULONG_PTR) * 8;
+        ULONG_PTR allowed = 0;
+        cpu_set_t set;
+        unsigned int count = 0, cpu;
+
+        if (sched_getaffinity( 0, sizeof(set), &set )) return;
+
+        for (cpu = 0; cpu < MAXIMUM_PROCESSORS && cpu < mask_bits; cpu++)
+        {
+            if (!CPU_ISSET( cpu, &set )) continue;
+            allowed |= (ULONG_PTR)1 << cpu;
+            count++;
+        }
+        if (!count) return;
+
+        /* keep the existing host CPU numbering when it is already 0..count-1 */
+        if (allowed != ((count == mask_bits) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << count) - 1))
+        {
+            cpu_override.mapping.cpu_count = count;
+            count = 0;
+            for (cpu = 0; cpu < MAXIMUM_PROCESSORS && cpu < mask_bits; cpu++)
+            {
+                if (!CPU_ISSET( cpu, &set )) continue;
+                cpu_override.mapping.host_cpu_id[count] = cpu;
+                cpu_override.siblings_mask[count] = (ULONG_PTR)1 << count;
+                count++;
+            }
+            goto done;
+        }
+#endif
         return;
+    }
 
 #ifdef _SC_NPROCESSORS_ONLN
     host_cpu_count = sysconf(_SC_NPROCESSORS_ONLN);
