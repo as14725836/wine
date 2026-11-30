@@ -71,8 +71,10 @@ jobs:
             dlls/ntdll/aarch64-windows/ntdll.dll \
             dlls/kernelbase/aarch64-windows/kernelbase.dll \
             dlls/ntdll/tests/aarch64-windows/ntdll_test.exe \
+            dlls/kernel32/tests/aarch64-windows/kernel32_test.exe \
             dlls/ntdll/i386-windows/ntdll.dll \
-            dlls/ntdll/tests/i386-windows/ntdll_test.exe 2>&1 | tee pe-build.log
+            dlls/ntdll/tests/i386-windows/ntdll_test.exe \
+            dlls/kernel32/tests/i386-windows/kernel32_test.exe 2>&1 | tee pe-build.log
 
       - name: Verify PE architectures and hybrid metadata
         working-directory: build-arm64ec
@@ -87,7 +89,8 @@ jobs:
           mkdir pe-reports
           for file in dlls/ntdll/aarch64-windows/ntdll.dll \
                       dlls/kernelbase/aarch64-windows/kernelbase.dll \
-                      dlls/ntdll/tests/aarch64-windows/ntdll_test.exe; do
+                      dlls/ntdll/tests/aarch64-windows/ntdll_test.exe \
+                      dlls/kernel32/tests/aarch64-windows/kernel32_test.exe; do
             report="pe-reports/arm64x-${file##*/}.txt"
             llvm-readobj --file-headers --coff-load-config "$file" > "$report"
             require_field '^Format: COFF-ARM64X$' "$report"
@@ -101,7 +104,8 @@ jobs:
           done
 
           for file in dlls/ntdll/i386-windows/ntdll.dll \
-                      dlls/ntdll/tests/i386-windows/ntdll_test.exe; do
+                      dlls/ntdll/tests/i386-windows/ntdll_test.exe \
+                      dlls/kernel32/tests/i386-windows/kernel32_test.exe; do
             report="pe-reports/i386-${file##*/}.txt"
             llvm-readobj --file-headers "$file" > "$report"
             require_field '^  Machine: IMAGE_FILE_MACHINE_I386 \(0x14C\)$' "$report"
@@ -132,3 +136,4 @@ jobs:
             build-arm64ec/dlls/ntdll/*-windows/ntdll.dll
             build-arm64ec/dlls/kernelbase/aarch64-windows/kernelbase.dll
             build-arm64ec/dlls/ntdll/tests/*-windows/ntdll_test.exe
+            build-arm64ec/dlls/kernel32/tests/*-windows/kernel32_test.exe
