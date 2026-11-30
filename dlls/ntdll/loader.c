@@ -1738,21 +1738,28 @@ static void call_tls_callbacks( HMODULE module, UINT reason )
 
     for (callback = (const PIMAGE_TLS_CALLBACK *)dir->AddressOfCallBacks; *callback; callback++)
     {
+        PIMAGE_TLS_CALLBACK proc = *callback;
+
         TRACE_(relay)("\1Call TLS callback (proc=%p,module=%p,reason=%s,reserved=0)\n",
-                      *callback, module, reason_names[reason] );
+                      proc, module, reason_names[reason] );
+        TRACE( "Calling TLS callback %p (module=%p,reason=%s)\n", proc, module, reason_names[reason] );
         __TRY
         {
-            call_dll_entry_point( (DLLENTRYPROC)*callback, module, reason, NULL );
+            call_dll_entry_point( (DLLENTRYPROC)proc, module, reason, NULL );
         }
         __EXCEPT_ALL
         {
+            NTSTATUS status = GetExceptionCode();
+
             TRACE_(relay)("\1exception %08lx in TLS callback (proc=%p,module=%p,reason=%s,reserved=0)\n",
-                          GetExceptionCode(), callback, module, reason_names[reason] );
+                          status, proc, module, reason_names[reason] );
+            WARN( "Exception %08lx in TLS callback %p (module=%p,reason=%s)\n",
+                  status, proc, module, reason_names[reason] );
             return;
         }
         __ENDTRY
         TRACE_(relay)("\1Ret  TLS callback (proc=%p,module=%p,reason=%s,reserved=0)\n",
-                      *callback, module, reason_names[reason] );
+                      proc, module, reason_names[reason] );
     }
 }
 
@@ -1795,6 +1802,8 @@ static NTSTATUS MODULE_InitDLL( WINE_MODREF *wm, UINT reason, LPVOID lpReserved 
         status = GetExceptionCode();
         TRACE_(relay)("\1exception %08lx in PE entry point (proc=%p,module=%p,reason=%s,res=%p)\n",
                       status, entry, module, reason_names[reason], lpReserved );
+        WARN( "Exception %08lx in PE entry point %p (module=%p,reason=%s,res=%p)\n",
+              status, entry, module, reason_names[reason], lpReserved );
     }
     __ENDTRY
 
@@ -1805,7 +1814,8 @@ static NTSTATUS MODULE_InitDLL( WINE_MODREF *wm, UINT reason, LPVOID lpReserved 
         TRACE_(relay)("\1Ret  PE DLL (proc=%p,module=%p %s,reason=%s,res=%p) retval=%x\n",
                       entry, module, debugstr_w(mod_name), reason_names[reason], lpReserved, retv );
     else
-        TRACE("(%p,%s,%p) - RETURN %d\n", module, reason_names[reason], lpReserved, retv );
+        TRACE("(%p,%s,%p) - RETURN %d status=%08lx\n",
+              module, reason_names[reason], lpReserved, retv, status );
 
     return status;
 }
@@ -1910,7 +1920,8 @@ static NTSTATUS process_attach( LDR_DDAG_NODE *node, LPVOID lpReserved )
 
                 /* point to the name so LdrInitializeThunk can print it */
                 last_failed_modref = wm;
-                WARN("Initialization of %s failed\n", debugstr_w(wm->ldr.BaseDllName.Buffer));
+                WARN("Initialization of %s failed, status %08lx\n",
+                     debugstr_w(wm->ldr.BaseDllName.Buffer), status);
             }
         }
     }
