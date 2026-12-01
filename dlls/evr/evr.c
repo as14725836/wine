@@ -250,10 +250,27 @@ static void evr_set_input_type(struct evr *filter, IMFMediaType *media_type)
         IMFVideoSampleAllocator_UninitializeSampleAllocator(filter->allocator);
 }
 
+static BOOL evr_is_supported_input_type(const GUID *subtype)
+{
+    return IsEqualGUID(subtype, &MFVideoFormat_ARGB32)
+            || IsEqualGUID(subtype, &MFVideoFormat_RGB32)
+            || IsEqualGUID(subtype, &MFVideoFormat_YUY2)
+            || IsEqualGUID(subtype, &MFVideoFormat_NV12);
+}
+
 static HRESULT evr_test_input_type(struct evr *filter, const AM_MEDIA_TYPE *mt, IMFMediaType **ret)
 {
     IMFMediaType *media_type;
     HRESULT hr = S_OK;
+
+    /* evr_render() and evr_copy_sample_buffer() only handle these formats.
+     * Reject other types here so upstream filters can negotiate a supported
+     * output type instead of connecting successfully and dropping every frame. */
+    if (!evr_is_supported_input_type(&mt->subtype))
+    {
+        TRACE("Rejecting unsupported input type %s.\n", debugstr_guid(&mt->subtype));
+        return VFW_E_TYPE_NOT_ACCEPTED;
+    }
 
     if (!filter->presenter)
         hr = evr_initialize(filter, NULL, NULL);
@@ -441,10 +458,7 @@ static HRESULT evr_render(struct strmbase_renderer *iface, IMediaSample *input_s
 
     IMFMediaType_GetGUID(filter->media_type, &MF_MT_SUBTYPE, &subtype);
 
-    if (IsEqualGUID(&subtype, &MFVideoFormat_ARGB32)
-            || IsEqualGUID(&subtype, &MFVideoFormat_RGB32)
-            || IsEqualGUID(&subtype, &MFVideoFormat_YUY2)
-            || IsEqualGUID(&subtype, &MFVideoFormat_NV12))
+    if (evr_is_supported_input_type(&subtype))
     {
         if (SUCCEEDED(hr = evr_copy_sample_buffer(filter, &subtype, input_sample, &sample)))
         {
