@@ -50,6 +50,14 @@ extern GList *find_element_factories(GstElementFactoryListType type, GstRank min
         GstCaps *element_sink_caps, GstCaps *element_src_caps);
 extern GstElement *find_element(GstElementFactoryListType type,
         GstCaps *element_sink_caps, GstCaps *element_src_caps);
+/* Optional GStreamer GL support. gstgl is loaded dynamically so that
+ * winegstreamer.so has no hard dependency on libgstgl-1.0.so.0; systems
+ * without it still get the full decoder/audio path, only GL post-processing
+ * is disabled. Use void * so this header does not require gstgl headers. */
+typedef void *(*wg_gst_gl_display_new_fn)(void);
+typedef void (*wg_gst_context_set_gl_display_fn)(GstContext *, void *);
+extern void *gl_display;
+extern wg_gst_context_set_gl_display_fn wg_gst_context_set_gl_display;
 /*
  * Append `element` to `container`, updates the pointer to the first and last elements in the
  * pipeline. Returns whether the operation succeeded.

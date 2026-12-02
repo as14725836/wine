@@ -40,8 +40,6 @@
 #include <gst/audio/audio.h>
 #include <gst/tag/tag.h>
 
-#include <gst/gl/gl.h>
-
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
 #include "winternl.h"
@@ -57,8 +55,9 @@ static bool wg_env_enabled(const char *name)
 
     return value && *value && strcmp(value, "0");
 }
+extern void *gl_display;
+extern wg_gst_context_set_gl_display_fn wg_gst_context_set_gl_display;
 
-extern GstGLDisplay *gl_display;
 
 typedef enum
 {
@@ -2500,10 +2499,10 @@ static NTSTATUS wg_parser_create(void *args)
     if (wg_env_enabled("WINE_GST_NO_GL"))
         GST_INFO("WINE_GST_NO_GL is set, disabling OpenGL post-processing.");
     if ((parser->use_opengl = !wg_env_enabled("WINE_GST_NO_GL")
-            && !!(params->flags & WG_PARSER_CREATE_FLAG_USE_OPENGL) && gl_display))
+            && !!(params->flags & WG_PARSER_CREATE_FLAG_USE_OPENGL) && gl_display && wg_gst_context_set_gl_display))
     {
-        if ((parser->context = gst_context_new(GST_GL_DISPLAY_CONTEXT_TYPE, false)))
-            gst_context_set_gl_display(parser->context, gl_display);
+        if ((parser->context = gst_context_new("gst.gl.GLDisplay", false)))
+            wg_gst_context_set_gl_display(parser->context, gl_display);
         else
         {
             GST_ERROR("Failed to create parser context");

@@ -23,15 +23,14 @@
 #endif
 
 #include "config.h"
-
 #include <assert.h>
+#include <dlfcn.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
 #define GLIB_VERSION_MIN_REQUIRED GLIB_VERSION_2_30
 #include <gst/gst.h>
-#include <gst/gl/gl.h>
 
 #include "ntstatus.h"
 #define WIN32_NO_STATUS
@@ -48,7 +47,8 @@
 GST_DEBUG_CATEGORY(wine);
 
 static UINT thread_count;
-GstGLDisplay *gl_display;
+void *gl_display;
+wg_gst_context_set_gl_display_fn wg_gst_context_set_gl_display;
 
 GstStreamType stream_type_from_caps(GstCaps *caps)
 {
@@ -401,13 +401,26 @@ NTSTATUS wg_init_gstreamer(void *arg)
 
     GST_INFO("GStreamer library version %s; wine built with %d.%d.%d.",
             gst_version_string(), GST_VERSION_MAJOR, GST_VERSION_MINOR, GST_VERSION_MICRO);
-
     if (!gst_element_register_winegstreamerstepper(NULL))
         GST_ERROR("Failed to register the stepper element");
 
-    if (!(gl_display = gst_gl_display_new()))
-        GST_ERROR("Failed to create OpenGL display");
-
+    /* Load GStreamer GL support at runtime. Never make it a hard dependency:
+     * on systems without libgstgl-1.0.so.0 the dynamic loader would otherwise
+     * fail to resolve these symbols and abort winegstreamer.so initialisation,
+     * hanging the game process. Decoding still works without GL post-processing. */
+    {
+        void *gstgl = dlopen("libgstgl-1.0.so.0", RTLD_LAZY | RTLD_LOCAL);
+        wg_gst_gl_display_new_fn display_new = gstgl ? (wg_gst_gl_display_new_fn)dlsym(gstgl, "gst_gl_display_new") : NULL;
+        wg_gst_context_set_gl_display_fn set_display = gstgl ? (wg_gst_context_set_gl_display_fn)dlsym(gstgl, "gst_context_set_gl_display") : NULL;
+        if (set_display)
+        {
+            wg_gst_context_set_gl_display = set_display;
+            if (display_new && !(gl_display = display_new()))
+                GST_ERROR("Failed to create OpenGL display");
+        }
+        else
+            GST_INFO("GStreamer GL support unavailable (libgstgl not found); disabling GL post-processing.");
+    }
     if (!media_converter_init())
     {
         GST_ERROR("Failed to init media converter.");
