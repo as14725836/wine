@@ -80,6 +80,7 @@ struct jpeg_decoder {
     struct decoder decoder;
     struct decoder_frame frame;
     BOOL cinfo_initialized;
+    BOOL eoi_inserted;
     IStream *stream;
     struct jpeg_decompress_struct cinfo;
     struct jpeg_error_mgr jerr;
@@ -119,32 +120,62 @@ static boolean source_mgr_fill_input_buffer(j_decompress_ptr cinfo)
     ULONG bytesread;
 
     hr = stream_read(This->stream, This->source_buffer, 1024, &bytesread);
-
     if (FAILED(hr) || bytesread == 0)
     {
+        /* Some game streams end before the JPEG EOI marker. libjpeg treats
+         * premature EOF as a fatal error unless the source manager supplies a
+         * fake EOI, so mirror the behaviour of libjpeg's stdio source manager.
+         * This lets the partially decoded image reach the game instead of
+         * failing the whole WIC decoder and provoking a NULL dereference. */
+        if (!This->eoi_inserted)
+        {
+            This->source_buffer[0] = 0xff;
+            This->source_buffer[1] = 0xd9;
+            This->source_mgr.next_input_byte = This->source_buffer;
+            This->source_mgr.bytes_in_buffer = 2;
+            This->eoi_inserted = TRUE;
+            WARN("Unexpected end of JPEG stream, inserting EOI marker.\n");
+            return TRUE;
+        }
         return FALSE;
     }
-    else
-    {
-        This->source_mgr.next_input_byte = This->source_buffer;
-        This->source_mgr.bytes_in_buffer = bytesread;
-        return TRUE;
-    }
+
+    This->source_mgr.next_input_byte = This->source_buffer;
+    This->source_mgr.bytes_in_buffer = bytesread;
+    return TRUE;
 }
 
 static void source_mgr_skip_input_data(j_decompress_ptr cinfo, long num_bytes)
 {
     struct jpeg_decoder *This = decoder_from_decompress(cinfo);
+    BYTE buffer[1024];
+    ULONG bytesread;
+    HRESULT hr;
 
-    if (num_bytes > This->source_mgr.bytes_in_buffer)
-    {
-        stream_seek(This->stream, num_bytes - This->source_mgr.bytes_in_buffer, STREAM_SEEK_CUR, NULL);
-        This->source_mgr.bytes_in_buffer = 0;
-    }
-    else if (num_bytes > 0)
+    if (num_bytes <= 0)
+        return;
+
+    if ((size_t)num_bytes <= This->source_mgr.bytes_in_buffer)
     {
         This->source_mgr.next_input_byte += num_bytes;
         This->source_mgr.bytes_in_buffer -= num_bytes;
+        return;
+    }
+
+    num_bytes -= This->source_mgr.bytes_in_buffer;
+    This->source_mgr.bytes_in_buffer = 0;
+
+    /* Skip by reading instead of seeking. Some game IStream implementations
+     * don't implement Seek reliably, and JPEG metadata segments can be large
+     * (EXIF/Photoshop/ICC), so a failed seek would desynchronise the stream and
+     * later make jpeg_read_scanlines() return 0. */
+    while (num_bytes > 0)
+    {
+        ULONG chunk = num_bytes > (long)sizeof(buffer) ? (ULONG)sizeof(buffer) : (ULONG)num_bytes;
+        hr = stream_read(This->stream, buffer, chunk, &bytesread);
+        if (FAILED(hr) || !bytesread)
+            break;
+        num_bytes -= bytesread;
     }
 }
 
@@ -175,9 +206,8 @@ static HRESULT CDECL jpeg_decoder_initialize(struct decoder* iface, IStream *str
         return E_FAIL;
 
     jpeg_CreateDecompress(&This->cinfo, JPEG_LIB_VERSION, sizeof(struct jpeg_decompress_struct));
-
     This->cinfo_initialized = TRUE;
-
+    This->eoi_inserted = FALSE;
     This->stream = stream;
 
     stream_seek(This->stream, 0, STREAM_SEEK_SET, NULL);
@@ -445,6 +475,7 @@ HRESULT CDECL jpeg_decoder_create(struct decoder_info *info, struct decoder **re
 
     This->decoder.vtable = &jpeg_decoder_vtable;
     This->cinfo_initialized = FALSE;
+    This->eoi_inserted = FALSE;
     This->stream = NULL;
     This->image_data = NULL;
     *result = &This->decoder;
