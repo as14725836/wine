@@ -26,7 +26,6 @@
 #include "d3d9.h"
 #include "mferror.h"
 #include "mfapi.h"
-#include "vfwmsgs.h"
 
 #include "initguid.h"
 #include "dxva2api.h"
@@ -270,21 +269,6 @@ static HRESULT evr_test_input_type(struct evr *filter, const AM_MEDIA_TYPE *mt, 
     if (!evr_is_supported_input_type(&mt->subtype))
     {
         TRACE("Rejecting unsupported input type %s.\n", debugstr_guid(&mt->subtype));
-        return VFW_E_TYPE_NOT_ACCEPTED;
-    }
-
-    /* evr_render() can only copy ARGB32, RGB32, YUY2 and NV12 samples, so
-     * rejecting anything else here keeps the negotiation and the rendering
-     * capability in sync. Otherwise the graph successfully connects with an
-     * unsupported subtype and then silently drops every frame, which looks
-     * like a black video window with working audio (for example MPEG-1 YV12
-     * video rendered through EVR). */
-    if (!IsEqualGUID(&mt->subtype, &MFVideoFormat_ARGB32)
-            && !IsEqualGUID(&mt->subtype, &MFVideoFormat_RGB32)
-            && !IsEqualGUID(&mt->subtype, &MFVideoFormat_YUY2)
-            && !IsEqualGUID(&mt->subtype, &MFVideoFormat_NV12))
-    {
-        WARN("Rejecting unsupported input type %s.\n", debugstr_guid(&mt->subtype));
         return VFW_E_TYPE_NOT_ACCEPTED;
     }
 
