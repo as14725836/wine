@@ -2926,6 +2926,14 @@ done:
  */
 static void destroy_whole_window( struct x11drv_win_data *data, BOOL already_destroyed )
 {
+    struct x11drv_thread_data *thread_data = x11drv_thread_data();
+
+    /* a window destroyed in the middle of a move/resize loop must not keep the X pointer */
+    if (thread_data && thread_data->grab_hwnd == data->hwnd)
+    {
+        if (data->display) XUngrabPointer( data->display, CurrentTime );
+        thread_data->grab_hwnd = NULL;
+    }
     TRACE( "win %p xwin %lx/%lx\n", data->hwnd, data->whole_window, data->client_window );
 
     if (!data->whole_window)
@@ -3226,8 +3234,14 @@ BOOL X11DRV_CreateWindow( HWND hwnd )
             if (!wcscmp( winstation_name, winsta0 ))
             {
                 /* listen to raw xinput event in the desktop window thread */
-                data->xinput2_rawinput = TRUE;
-                x11drv_xinput2_enable( data->display, DefaultRootWindow( data->display ) );
+                const char *raw_touch = getenv( "WINE_X11_RAW_TOUCH" );
+
+                if (!raw_touch || strcmp( raw_touch, "0" ))
+                {
+                    data->xinput2_rawinput = TRUE;
+                    x11drv_xinput2_enable( data->display, DefaultRootWindow( data->display ) );
+                }
+                else TRACE( "raw touch input disabled by WINE_X11_RAW_TOUCH=0\n" );
             }
         }
         /* create the cursor clipping window */
@@ -3597,7 +3611,7 @@ void X11DRV_SetCapture( HWND hwnd, UINT flags )
     if (hwnd)
     {
         if (!(data = get_win_data( NtUserGetAncestor( hwnd, GA_ROOT )))) return;
-        if (data->whole_window)
+        if (data->whole_window && data->whole_window != root_window)
         {
             XGrabPointer( data->display, data->whole_window, False,
                           PointerMotionMask | ButtonPressMask | ButtonReleaseMask,
@@ -3605,11 +3619,35 @@ void X11DRV_SetCapture( HWND hwnd, UINT flags )
             XFlush( data->display );
             thread_data->grab_hwnd = data->hwnd;
         }
+        else if (data->whole_window)
+        {
+            /* The virtual desktop window spans the whole X screen: an active grab on it
+             * would swallow the pointer and touch events of everything drawn outside the
+             * Wine window, so never take it. */
+            WARN( "refusing to grab the desktop window %p\n", data->hwnd );
+            thread_data->grab_hwnd = NULL;
+        }
         release_win_data( data );
     }
     else  /* release capture */
     {
-        if (!(data = get_win_data( thread_data->grab_hwnd ))) return;
+        /* Always release, also when the recorded window is already gone: a leaked active
+         * grab keeps delivering every pointer and touch event to Wine, which leaves the
+         * rest of the screen unresponsive. */
+        if (!thread_data->grab_hwnd)
+        {
+            if (thread_display())
+            {
+                XUngrabPointer( thread_display(), CurrentTime );
+                XFlush( thread_display() );
+            }
+            return;
+        }
+        if (!(data = get_win_data( thread_data->grab_hwnd )))
+        {
+            thread_data->grab_hwnd = NULL;
+            return;
+        }
         XUngrabPointer( data->display, CurrentTime );
         XFlush( data->display );
         thread_data->grab_hwnd = NULL;

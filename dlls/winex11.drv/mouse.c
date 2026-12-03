@@ -471,6 +471,26 @@ static BOOL grab_clipping_window( const RECT *clip )
     if (!is_current_process_focused()) return TRUE;
 
     if (!data) return FALSE;
+
+    /* In virtual desktop mode the desktop is a single X window.  A clip rectangle
+     * that covers the whole desktop needs no confinement, but the active pointer
+     * grab it installs would redirect every pointer and touch event of the X
+     * screen to Wine, leaving the area outside the desktop window unresponsive.
+     * Skip that grab and drop a stale one instead. */
+    if (is_virtual_desktop())
+    {
+        Window root, child;
+        int x, y;
+        unsigned int width, height, border, depth;
+
+        if (XGetGeometry( data->display, root_window, &root, &x, &y, &width, &height, &border, &depth ) &&
+            clip->left <= 0 && clip->top <= 0 &&
+            clip->right >= (int)width && clip->bottom >= (int)height)
+        {
+            WARN( "skipping pointer clip to the whole virtual desktop %s\n", wine_dbgstr_rect( clip ) );
+            return FALSE;
+        }
+    }
     if (!(clip_window = init_clip_window())) return TRUE;
 
     if (keyboard_grabbed)
