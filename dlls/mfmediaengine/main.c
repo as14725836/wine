@@ -20,6 +20,7 @@
 
 #include <math.h>
 #include <stdarg.h>
+#include <stdlib.h>
 
 #include "windef.h"
 #include "winbase.h"
@@ -1494,6 +1495,21 @@ static HRESULT media_engine_create_topology(struct media_engine *engine, IMFMedi
     return hr;
 }
 
+/* Some frame server applications expect playback to start as soon as the source
+ * is loaded and never call Play(). Treat those engines as autoplay, with a kill
+ * switch for the poster-frame behaviour some other applications rely on. */
+static BOOL termux_frame_server_autoplay_disabled(void)
+{
+    static int disabled = -1;
+
+    if (disabled < 0)
+    {
+        const char *value = getenv("WINE_MF_NO_FRAME_SERVER_AUTOPLAY");
+        disabled = value && value[0] != '\0';
+    }
+    return disabled;
+}
+
 static void media_engine_start_playback(struct media_engine *engine)
 {
     IMFMediaSession_Start(engine->session, &GUID_NULL, &engine->presentation.start_position);
@@ -1522,6 +1538,12 @@ static HRESULT WINAPI media_engine_load_handler_Invoke(IMFAsyncCallback *iface, 
     IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_LOADSTART, 0, 0);
 
     start_playback = engine->flags & FLAGS_ENGINE_PLAY_PENDING;
+    if (!start_playback && engine->mode == MEDIA_ENGINE_FRAME_SERVER_MODE
+            && !(engine->flags & FLAGS_ENGINE_PAUSED) && !termux_frame_server_autoplay_disabled())
+    {
+        WARN("termux_mf_probe: frame server source loaded, starting playback implicitly.\n");
+        start_playback = TRUE;
+    }
     media_engine_set_flag(engine, FLAGS_ENGINE_SOURCE_PENDING | FLAGS_ENGINE_PLAY_PENDING, FALSE);
 
     if (engine->extension)
@@ -3004,12 +3026,11 @@ static HRESULT WINAPI media_engine_TransferVideoFrame(IMFMediaEngineEx *iface, I
 static HRESULT WINAPI media_engine_OnVideoStreamTick(IMFMediaEngineEx *iface, LONGLONG *pts)
 {
     struct media_engine *engine = impl_from_IMFMediaEngineEx(iface);
+    BOOL first_frame = FALSE;
     HRESULT hr;
 
     TRACE("%p, %p.\n", iface, pts);
-
     EnterCriticalSection(&engine->cs);
-
     if (engine->flags & FLAGS_ENGINE_SHUT_DOWN)
         hr = MF_E_SHUTDOWN;
     else if (!pts)
@@ -3017,15 +3038,21 @@ static HRESULT WINAPI media_engine_OnVideoStreamTick(IMFMediaEngineEx *iface, LO
     else
     {
         MFTIME clocktime;
+
         *pts = MINLONGLONG;
         if (SUCCEEDED(IMFPresentationClock_GetTime(engine->clock, &clocktime)))
             hr = video_frame_sink_get_pts(engine->presentation.frame_sink, clocktime, pts);
         else
             hr = S_FALSE;
+        if (hr == S_OK && !(engine->flags & FLAGS_ENGINE_FIRST_FRAME))
+        {
+            media_engine_set_flag(engine, FLAGS_ENGINE_FIRST_FRAME, TRUE);
+            first_frame = TRUE;
+        }
     }
-
     LeaveCriticalSection(&engine->cs);
-
+    if (first_frame)
+        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, 0, 0);
     return hr;
 }
 
