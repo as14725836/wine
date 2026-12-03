@@ -9301,14 +9301,18 @@ HRESULT WINAPI MFCreateDXGIDeviceManager(UINT *token, IMFDXGIDeviceManager **man
     /* Some applications probe for a DXGI device manager and give up on the
      * whole Media Foundation path when creation succeeds but the manager is
      * unusable. Allow forcing the E_NOTIMPL answer they expect. */
+    if (!token || !manager)
+        return E_POINTER;
+
     if (do_not_create && do_not_create[0] != '\0')
     {
+        /* Clear the outputs: callers that ignore the failure must not keep a
+         * stale manager pointer from the stack. */
+        *token = 0;
+        *manager = NULL;
         FIXME( "WINE_DO_NOT_CREATE_DXGI_DEVICE_MANAGER set, stubbing out\n" );
         return E_NOTIMPL;
     }
-
-    if (!token || !manager)
-        return E_POINTER;
 
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;

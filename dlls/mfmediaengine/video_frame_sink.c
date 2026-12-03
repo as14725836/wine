@@ -363,7 +363,14 @@ static HRESULT WINAPI video_frame_sink_stream_GetMediaTypeHandler(IMFStreamSink 
 static void video_frame_sink_stream_request_sample(struct video_frame_sink *sink)
 {
     if (sink->sample_request_pending || sink->eos)
+    {
+        WARN("termux_mf_probe: request_sample skipped, pending %d, eos %d, queued %u.\n",
+                (int)sink->sample_request_pending, (int)sink->eos, sink->queue.used);
         return;
+    }
+
+    WARN("termux_mf_probe: request_sample queued %u, state %d, rate %.3f.\n",
+            sink->queue.used, (int)sink->state, (double)sink->rate);
 
     IMFStreamSink_QueueEvent(&sink->IMFStreamSink_iface, MEStreamSinkRequestSample, &GUID_NULL, S_OK, NULL);
     sink->sample_request_pending = TRUE;
@@ -392,6 +399,10 @@ static HRESULT WINAPI video_frame_sink_stream_ProcessSample(IMFStreamSink *iface
 
     if (!sample)
         return S_OK;
+
+    WARN("termux_mf_probe: ProcessSample %p, state %d, rate %.3f, queued %u, pending %d, eos %d.\n",
+            sample, (int)sink->state, (double)sink->rate, sink->queue.used,
+            (int)sink->sample_request_pending, (int)sink->eos);
 
     EnterCriticalSection(&sink->cs);
 
@@ -1302,6 +1313,8 @@ HRESULT video_frame_sink_get_pts(struct video_frame_sink *sink, MFTIME clocktime
         LeaveCriticalSection(&sink->cs);
     }
 
+    WARN("termux_mf_probe: get_pts hr %#lx, clock %lld, pts %lld, queued %u.\n",
+            hr, (long long)clocktime, (long long)*pts, sink ? sink->queue.used : 0u);
     return hr;
 }
 
