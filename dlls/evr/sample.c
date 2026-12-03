@@ -595,11 +595,29 @@ static HRESULT sample_allocator_create_samples(struct sample_allocator *allocato
         {
             if (service)
             {
-                if (SUCCEEDED(hr = IDirectXVideoProcessorService_CreateSurface(service, width, height,
-                        0, format, D3DPOOL_DEFAULT, 0, DXVA2_VideoProcessorRenderTarget, &surface, NULL)))
+                /* termux_evr_mf_samples: wined3d 拒绝把平面 YUV(I420/YV12) 当作 D3DPOOL_DEFAULT 的
+                   offscreen plain surface，直接失败会让 MF 输出节点加不进会话（黑屏有声）。
+                   这里先给 SYSTEMMEM 的 CPU 表面，让 mixer 的 CPU YUV->RGB32 转换接管；
+                   仍失败才退回 2D 系统内存缓冲，至少保证会话能建起来。 */
+                hr = IDirectXVideoProcessorService_CreateSurface(service, width, height,
+                        0, format, D3DPOOL_DEFAULT, 0, DXVA2_VideoProcessorRenderTarget, &surface, NULL);
+                if (FAILED(hr))
+                {
+                    WARN("termux_evr_mf_samples: D3DPOOL_DEFAULT surface %ux%u format %#x (%s) failed, hr %#lx, retrying with SYSTEMMEM.\n",
+                            width, height, format, debugstr_guid(&subtype), hr);
+                    hr = IDirectXVideoProcessorService_CreateSurface(service, width, height,
+                            0, format, D3DPOOL_SYSTEMMEM, 0, DXVA2_VideoProcessorRenderTarget, &surface, NULL);
+                }
+                if (SUCCEEDED(hr))
                 {
                     hr = MFCreateDXSurfaceBuffer(&IID_IDirect3DSurface9, (IUnknown *)surface, FALSE, &buffer);
                     IDirect3DSurface9_Release(surface);
+                }
+                else
+                {
+                    WARN("termux_evr_mf_samples: system memory surface %ux%u format %#x (%s) failed, hr %#lx, using a 2D buffer.\n",
+                            width, height, format, debugstr_guid(&subtype), hr);
+                    hr = MFCreate2DMediaBuffer(width, height, format, FALSE, &buffer);
                 }
             }
             else

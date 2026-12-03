@@ -48,6 +48,10 @@ struct input_stream
     MFVideoArea aperture;
     IMFSample *sample;
     unsigned int sample_requested : 1;
+
+    /* termux_evr_mf_mixer_cpu: cached RGB32 surface for CPU-converted planar YUV samples. */
+    IDirect3DSurface9 *termux_cpu_surface;
+    UINT termux_cpu_width, termux_cpu_height;
 };
 
 struct rt_format
@@ -230,6 +234,11 @@ static void video_mixer_clear_types(struct video_mixer *mixer)
         if (mixer->inputs[i].media_type)
             IMFMediaType_Release(mixer->inputs[i].media_type);
         mixer->inputs[i].media_type = NULL;
+        /* termux_evr_mf_mixer_cpu: release cached CPU-converted surface. */
+        if (mixer->inputs[i].termux_cpu_surface)
+            IDirect3DSurface9_Release(mixer->inputs[i].termux_cpu_surface);
+        mixer->inputs[i].termux_cpu_surface = NULL;
+        mixer->inputs[i].termux_cpu_width = mixer->inputs[i].termux_cpu_height = 0;
     }
     video_mixer_flush_input(mixer);
     for (i = 0; i < mixer->output.rt_formats_count; ++i)
@@ -1154,6 +1163,12 @@ static HRESULT WINAPI video_mixer_transform_ProcessMessage(IMFTransform *iface, 
 
             break;
 
+        /* termux_evr_dxva2: 上游把 0x10000003 (MFT_MESSAGE_NOTIFY_START_OF_STREAM)
+         * 落到 default 分支返回 E_NOTIMPL，调用方据此认为 mixer 拒绝起流，
+         * 于是永远不出帧（日志里的 Message not handled 268435459）。 */
+        case MFT_MESSAGE_NOTIFY_START_OF_STREAM:
+            break;
+
         case MFT_MESSAGE_NOTIFY_BEGIN_STREAMING:
         case MFT_MESSAGE_NOTIFY_END_STREAMING:
             if (mixer->is_streaming)
@@ -1172,8 +1187,9 @@ static HRESULT WINAPI video_mixer_transform_ProcessMessage(IMFTransform *iface, 
             break;
 
         default:
+            /* termux_evr_dxva2: 未实现的控制消息不应让整条视频管线失败 */
             WARN("Message not handled %d.\n", message);
-            hr = E_NOTIMPL;
+            hr = S_OK;
     }
 
     LeaveCriticalSection(&mixer->cs);
@@ -1298,6 +1314,200 @@ static void video_mixer_correct_aspect_ratio(const RECT *src, RECT *dst)
    }
 }
 
+/* termux_evr_mf_mixer_cpu: planar YUV samples (I420/YV12) cannot be exposed as IDirect3DSurface9, so the
+ * mixer's StretchRect path fails with E_NOTIMPL and the video stays black. Convert such
+ * samples into an RGB32 system-memory surface on the CPU and let StretchRect do the rest. */
+#define TERMUX_YUV_LUT_SIZE       2048
+#define TERMUX_YUV_LUT_BIAS       1024
+static BYTE termux_yuv_lut_r[TERMUX_YUV_LUT_SIZE];
+static BYTE termux_yuv_lut_g[TERMUX_YUV_LUT_SIZE];
+static BYTE termux_yuv_lut_b[TERMUX_YUV_LUT_SIZE];
+static BOOL termux_yuv_lut_ready;
+static DWORD termux_convert_period_start;
+static DWORD termux_convert_ms_total;
+static unsigned int termux_convert_count;
+
+static void termux_yuv_init_luts(void)
+{
+    int i, value;
+
+    if (termux_yuv_lut_ready)
+        return;
+
+    for (i = 0; i < TERMUX_YUV_LUT_SIZE; ++i)
+    {
+        value = i - TERMUX_YUV_LUT_BIAS;
+        if (value < 0) value = 0;
+        if (value > 255) value = 255;
+        termux_yuv_lut_r[i] = value;
+        termux_yuv_lut_g[i] = value;
+        termux_yuv_lut_b[i] = value;
+    }
+
+    termux_yuv_lut_ready = TRUE;
+}
+
+/* Lookup-table based BT.601 limited range conversion: no per-pixel clamp branches. */
+static inline DWORD termux_yuv_pixel(BYTE luma, int chroma_r, int chroma_g, int chroma_b)
+{
+    int scaled = 298 * ((int)luma - 16);
+
+    return ((DWORD)termux_yuv_lut_r[((scaled + chroma_r + 128) >> 8) + TERMUX_YUV_LUT_BIAS] << 16)
+            | ((DWORD)termux_yuv_lut_g[((scaled + chroma_g + 128) >> 8) + TERMUX_YUV_LUT_BIAS] << 8)
+            | (DWORD)termux_yuv_lut_b[((scaled + chroma_b + 128) >> 8) + TERMUX_YUV_LUT_BIAS];
+}
+
+static void termux_mixer_yuv_to_rgb32(BYTE *dst, UINT dst_pitch, const BYTE *y_plane,
+        const BYTE *u_plane, const BYTE *v_plane, UINT width, UINT height,
+        UINT y_pitch, UINT uv_pitch)
+{
+    UINT x, y;
+
+    for (y = 0; y < height; ++y)
+    {
+        const BYTE *ys = y_plane + y * y_pitch;
+        const BYTE *us = u_plane + (y / 2) * uv_pitch;
+        const BYTE *vs = v_plane + (y / 2) * uv_pitch;
+        DWORD *dst_row = (DWORD *)(dst + y * dst_pitch);
+
+        /* Two luma samples share one chroma pair, so process them together. */
+        for (x = 0; x + 1 < width; x += 2)
+        {
+            int u = (int)us[x / 2] - 128;
+            int v = (int)vs[x / 2] - 128;
+            int chroma_r = 409 * v;
+            int chroma_g = -100 * u - 208 * v;
+            int chroma_b = 516 * u;
+
+            dst_row[x] = termux_yuv_pixel(ys[x], chroma_r, chroma_g, chroma_b);
+            dst_row[x + 1] = termux_yuv_pixel(ys[x + 1], chroma_r, chroma_g, chroma_b);
+        }
+        if (x < width)
+        {
+            int u = (int)us[x / 2] - 128;
+            int v = (int)vs[x / 2] - 128;
+
+            dst_row[x] = termux_yuv_pixel(ys[x], 409 * v, -100 * u - 208 * v, 516 * u);
+        }
+    }
+}
+
+static HRESULT video_mixer_termux_cpu_surface(struct video_mixer *mixer, struct input_stream *stream,
+        IDirect3DSurface9 **surface)
+{
+    IMFMediaBuffer *buffer = NULL;
+    IMF2DBuffer *buffer_2d = NULL;
+    IDirect3DDevice9 *device = NULL;
+    D3DLOCKED_RECT locked_rect;
+    GUID subtype;
+    DWORD fourcc;
+    UINT width = 0, height = 0;
+    UINT64 frame_size;
+    BYTE *data = NULL;
+    LONG pitch = 0;
+    DWORD convert_start, convert_elapsed;
+    HRESULT hr;
+
+    *surface = NULL;
+
+    if (!stream->media_type || !stream->sample)
+        return E_FAIL;
+    if (FAILED(hr = IMFMediaType_GetGUID(stream->media_type, &MF_MT_SUBTYPE, &subtype)))
+        return hr;
+    fourcc = subtype.Data1;
+    if (fourcc != MAKEFOURCC('I','4','2','0') && fourcc != MAKEFOURCC('Y','V','1','2'))
+        return E_FAIL;
+    if (FAILED(hr = IMFMediaType_GetUINT64(stream->media_type, &MF_MT_FRAME_SIZE, &frame_size)))
+        return hr;
+    width = frame_size >> 32;
+    height = frame_size;
+    if (!width || !height)
+        return E_FAIL;
+
+    if (FAILED(hr = IMFSample_GetBufferByIndex(stream->sample, 0, &buffer)))
+        return hr;
+    hr = IMFMediaBuffer_QueryInterface(buffer, &IID_IMF2DBuffer, (void **)&buffer_2d);
+    IMFMediaBuffer_Release(buffer);
+    if (FAILED(hr))
+        return hr;
+
+    if (FAILED(hr = video_mixer_get_d3d_device(mixer, &device)))
+    {
+        IMF2DBuffer_Release(buffer_2d);
+        return hr;
+    }
+    if (FAILED(hr = IMF2DBuffer_Lock2D(buffer_2d, &data, &pitch)))
+    {
+        IMF2DBuffer_Release(buffer_2d);
+        IDirect3DDeviceManager9_UnlockDevice(mixer->device_manager, mixer->device_handle, FALSE);
+        return hr;
+    }
+
+    if (!stream->termux_cpu_surface || stream->termux_cpu_width != width
+            || stream->termux_cpu_height != height)
+    {
+        if (stream->termux_cpu_surface)
+            IDirect3DSurface9_Release(stream->termux_cpu_surface);
+        stream->termux_cpu_surface = NULL;
+        stream->termux_cpu_width = stream->termux_cpu_height = 0;
+
+        /* D3DPOOL_DEFAULT 的离屏表面在 d3d9 里额外拿到 MAP_R|MAP_W，可以 LockRect；
+         * 而 SYSTEMMEM 表面会被 StretchRect 直接拒绝（Source resource is not in DEFAULT pool）。 */
+        if (FAILED(hr = IDirect3DDevice9_CreateOffscreenPlainSurface(device, width, height,
+                D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, &stream->termux_cpu_surface, NULL)))
+        {
+            WARN("termux_evr_mf_mixer_cpu: failed to create %ux%u RGB32 surface, hr %#lx.\n", width, height, hr);
+            goto done;
+        }
+        stream->termux_cpu_width = width;
+        stream->termux_cpu_height = height;
+    }
+
+    if (FAILED(hr = IDirect3DSurface9_LockRect(stream->termux_cpu_surface, &locked_rect, NULL, 0)))
+        goto done;
+
+    termux_yuv_init_luts();
+    convert_start = GetTickCount();
+
+    if (fourcc == MAKEFOURCC('I','4','2','0'))
+        termux_mixer_yuv_to_rgb32(locked_rect.pBits, locked_rect.Pitch, data,
+                data + pitch * height, data + pitch * height + (pitch / 2) * (height / 2),
+                width, height, pitch, pitch / 2);
+    else
+        termux_mixer_yuv_to_rgb32(locked_rect.pBits, locked_rect.Pitch, data,
+                data + pitch * height + (pitch / 2) * (height / 2), data + pitch * height,
+                width, height, pitch, pitch / 2);
+
+    IDirect3DSurface9_UnlockRect(stream->termux_cpu_surface);
+    IDirect3DSurface9_AddRef(stream->termux_cpu_surface);
+    *surface = stream->termux_cpu_surface;
+    hr = S_OK;
+
+    convert_elapsed = GetTickCount() - convert_start;
+    termux_convert_ms_total += convert_elapsed;
+    if (!termux_convert_period_start)
+        termux_convert_period_start = convert_start;
+    if (!(++termux_convert_count % 60))
+    {
+        DWORD now = GetTickCount();
+        unsigned int period = now - termux_convert_period_start;
+
+        WARN("termux_evr_mf_mixer_cpu: %u frames, cpu convert %.1f ms/frame, interval %.1f ms (%.1f fps).\n",
+                termux_convert_count, (double)termux_convert_ms_total / termux_convert_count,
+                (double)period / termux_convert_count,
+                period ? 1000.0 * termux_convert_count / (double)period : 0.0);
+        termux_convert_ms_total = 0;
+        termux_convert_count = 0;
+        termux_convert_period_start = now;
+    }
+
+done:
+    IMF2DBuffer_Unlock2D(buffer_2d);
+    IMF2DBuffer_Release(buffer_2d);
+    IDirect3DDeviceManager9_UnlockDevice(mixer->device_manager, mixer->device_handle, FALSE);
+    return hr;
+}
+
 static void video_mixer_render(struct video_mixer *mixer, IDirect3DSurface9 *rt)
 {
     DXVA2_VideoSample samples[MAX_MIXER_INPUT_STREAMS] = {{ 0 }};
@@ -1330,8 +1540,18 @@ static void video_mixer_render(struct video_mixer *mixer, IDirect3DSurface9 *rt)
 
         if (FAILED(hr = video_mixer_get_sample_surface(stream->sample, &surface)))
         {
-            WARN("Failed to get source surface for stream %u, hr %#lx.\n", i, hr);
-            break;
+            HRESULT termux_hr;
+
+            /* termux_evr_mf_mixer_cpu: 2D memory buffers have no IDirect3DSurface9; convert on CPU. */
+            termux_hr = video_mixer_termux_cpu_surface(mixer, stream, &surface);
+            if (FAILED(termux_hr))
+            {
+                WARN("Failed to get source surface for stream %u, hr %#lx (cpu fallback hr %#lx).\n",
+                        i, hr, termux_hr);
+                break;
+            }
+            WARN("termux_evr_mf_mixer_cpu: using CPU-converted RGB32 surface for stream %u.\n", i);
+            hr = S_OK;
         }
 
         /* Full input frame corrected to full destination rectangle. */
