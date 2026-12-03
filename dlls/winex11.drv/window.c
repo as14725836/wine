@@ -1088,13 +1088,18 @@ static void set_mwm_hints( struct x11drv_win_data *data, UINT style, UINT ex_sty
 
     if (data->hwnd == NtUserGetDesktopWindow())
     {
-        mwm_hints.functions        = MWM_FUNC_MOVE | MWM_FUNC_MINIMIZE | MWM_FUNC_CLOSE;
+        mwm_hints.functions        = MWM_FUNC_MOVE | MWM_FUNC_MINIMIZE | MWM_FUNC_MAXIMIZE | MWM_FUNC_CLOSE;
         if (is_desktop_fullscreen())
         {
             mwm_hints.decorations = 0;
             mwm_hints.functions |= MWM_FUNC_RESIZE;  /* some WMs need this to make it fullscreen */
         }
-        else mwm_hints.decorations = MWM_DECOR_TITLE | MWM_DECOR_BORDER | MWM_DECOR_MENU | MWM_DECOR_MINIMIZE;
+        else
+        {
+            mwm_hints.decorations = MWM_DECOR_TITLE | MWM_DECOR_BORDER | MWM_DECOR_MENU |
+                                    MWM_DECOR_MINIMIZE | MWM_DECOR_MAXIMIZE | MWM_DECOR_RESIZEH;
+            mwm_hints.functions |= MWM_FUNC_RESIZE;
+        }
     }
     else
     {
@@ -1249,27 +1254,36 @@ static void set_initial_wm_hints( Display *display, Window window )
     /* class hints */
     if ((class_hints = XAllocClassHint()))
     {
-        static char steam_proton[] = "steam_proton";
-        const char *app_id = getenv("SteamAppId");
-        char proton_app_class[128];
-
-        if(!app_id || !*app_id) {
-            app_id = getenv("WINE_WMCLASS");
+        if (window == root_window)
+        {
+            /* The virtual desktop is a normal managed window.  Don't tag it
+             * as a Steam Proton game window or WM rules may force it
+             * borderless.  Keep the neutral class used by upstream Wine. */
+            class_hints->res_name = "wine";
+            class_hints->res_class = "Wine";
         }
+        else
+        {
+            static char steam_proton[] = "steam_proton";
+            const char *app_id = getenv("SteamAppId");
+            char proton_app_class[128];
 
-        if(app_id && *app_id){
-            snprintf(proton_app_class, sizeof(proton_app_class), "steam_app_%s", app_id);
-            class_hints->res_name = proton_app_class;
-            class_hints->res_class = proton_app_class;
-        }else{
-            class_hints->res_name = steam_proton;
-            class_hints->res_class = steam_proton;
+            if(!app_id || !*app_id) {
+                app_id = getenv("WINE_WMCLASS");
+            }
+
+            if(app_id && *app_id){
+                snprintf(proton_app_class, sizeof(proton_app_class), "steam_app_%s", app_id);
+                class_hints->res_name = proton_app_class;
+                class_hints->res_class = proton_app_class;
+            }else{
+                class_hints->res_name = steam_proton;
+                class_hints->res_class = steam_proton;
+            }
         }
-
         XSetClassHint( display, window, class_hints );
         XFree( class_hints );
     }
-
     /* set the WM_CLIENT_MACHINE and WM_LOCALE_NAME properties */
     XSetWMProperties(display, window, NULL, NULL, NULL, 0, NULL, NULL, NULL);
     /* set the pid. together, these properties are needed so the window manager can kill us if we freeze */
