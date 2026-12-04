@@ -1537,6 +1537,9 @@ static HRESULT WINAPI media_engine_load_handler_Invoke(IMFAsyncCallback *iface, 
     engine->network_state = MF_MEDIA_ENGINE_NETWORK_LOADING;
     IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_LOADSTART, 0, 0);
 
+    WARN("termux_mf_load: mode %d, play_pending %d, paused %d, autoplay_disabled %d.\n",
+            (int)engine->mode, !!(engine->flags & FLAGS_ENGINE_PLAY_PENDING),
+            !!(engine->flags & FLAGS_ENGINE_PAUSED), termux_frame_server_autoplay_disabled());
     start_playback = engine->flags & FLAGS_ENGINE_PLAY_PENDING;
     if (!start_playback && engine->mode == MEDIA_ENGINE_FRAME_SERVER_MODE
             && !(engine->flags & FLAGS_ENGINE_PAUSED) && !termux_frame_server_autoplay_disabled())
@@ -3745,6 +3748,9 @@ static HRESULT init_media_engine(DWORD flags, IMFAttributes *attributes, struct 
         else
             engine->mode = MEDIA_ENGINE_AUDIO_MODE;
     }
+
+    WARN("termux_mf_build: v2 frame-server patch, mode %d, hwnd %llu, format hr %#lx.\n",
+            (int)engine->mode, (unsigned long long)playback_hwnd, hr);
 
     return S_OK;
 }
