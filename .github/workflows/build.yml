@@ -118,6 +118,8 @@ jobs:
           BUILD_NAME="wine-${SAFE_WINE_VERSION}-${COMMIT_HASH}-${SAFE_WINE_BRANCH}-wow64"
 
           echo "BUILD_NAME=$BUILD_NAME" >> "$GITHUB_ENV"
+          RELEASE_TAG="wine-${SAFE_WINE_VERSION}-${SAFE_WINE_BRANCH}-wow64"
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
           echo "WINE_VERSION_ACTUAL=$WINE_VERSION_ACTUAL" >> "$GITHUB_ENV"
           echo "SAFE_WINE_BRANCH=$SAFE_WINE_BRANCH" >> "$GITHUB_ENV"
           echo "SAFE_WINE_VERSION=$SAFE_WINE_VERSION" >> "$GITHUB_ENV"
@@ -518,6 +520,24 @@ jobs:
             ${{ github.workspace }}/checksums.txt
           retention-days: 30
 
+      - name: Delete the previous release of this branch
+        if: >
+          (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/upgrade/dwproton-11.0-17')
+          && (github.event_name == 'push'
+              || (github.event_name == 'workflow_dispatch'
+                  && (github.event.inputs.build_type || 'wine-wow64') == 'wine-wow64'))
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Deleting previous release $RELEASE_TAG"
+            gh release delete "$RELEASE_TAG" --yes --cleanup-tag
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "Deleting leftover tag $RELEASE_TAG"
+            git push origin ":refs/tags/$RELEASE_TAG"
+          fi
+
       - name: 发布 Wine 到 GitHub Release
         uses: softprops/action-gh-release@v2
         # master 与升级分支的 push / 手动构建均发布。
@@ -528,7 +548,7 @@ jobs:
               || (github.event_name == 'workflow_dispatch'
                   && (github.event.inputs.build_type || 'wine-wow64') == 'wine-wow64'))
         with:
-          tag_name: ${{ env.BUILD_NAME }}
+          tag_name: ${{ env.RELEASE_TAG }}
           name: Wine ${{ steps.wine_meta.outputs.safe_wine_branch || 'master' }} ${{ steps.wine_meta.outputs.safe_wine_version || 'latest' }} (WOW64 with Vulkan & GStreamer for Termux)
           # 让 tag 指向本次构建的 commit，并把该 Release 设为 latest
           target_commitish: ${{ github.sha }}
