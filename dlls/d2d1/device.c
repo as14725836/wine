@@ -4258,7 +4258,8 @@ shape_info[] =
 };
 
 static HRESULT d2d_device_context_init(struct d2d_device_context *render_target,
-        struct d2d_device *device, IUnknown *outer_unknown, const struct d2d_device_context_ops *ops)
+        struct d2d_device *device, IUnknown *outer_unknown, const struct d2d_device_context_ops *ops,
+        D2D1_DEVICE_CONTEXT_OPTIONS options)
 {
     D3D11_SUBRESOURCE_DATA buffer_data;
     IDWriteFactory *dwrite_factory;
@@ -4293,8 +4294,11 @@ static HRESULT d2d_device_context_init(struct d2d_device_context *render_target,
     ID2D1Device6_AddRef(&render_target->device->ID2D1Device6_iface);
 
     factory = unsafe_impl_from_ID2D1Factory(render_target->factory);
-    if (factory->factory_type == D2D1_FACTORY_TYPE_MULTI_THREADED)
+    if ((factory->factory_type == D2D1_FACTORY_TYPE_MULTI_THREADED) ||
+        (options & D2D1_DEVICE_CONTEXT_OPTIONS_ENABLE_MULTITHREADED_OPTIMIZATIONS))
         render_target->cs = &factory->cs;
+    if (options & ~D2D1_DEVICE_CONTEXT_OPTIONS_ENABLE_MULTITHREADED_OPTIMIZATIONS)
+        FIXME("Ignoring unknown device context options %#x.\n", (unsigned int)options);
 
     render_target->outer_unknown = outer_unknown ? outer_unknown : &render_target->IUnknown_iface;
     render_target->ops = ops;
@@ -4507,7 +4511,7 @@ HRESULT d2d_d3d_create_render_target(struct d2d_device *device, IDXGISurface *su
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
 
-    if (FAILED(hr = d2d_device_context_init(object, device, outer_unknown, ops)))
+    if (FAILED(hr = d2d_device_context_init(object, device, outer_unknown, ops, 0)))
     {
         WARN("Failed to initialise render target, hr %#lx.\n", hr);
         free(object);
@@ -4630,13 +4634,9 @@ static HRESULT d2d_device_create_device_context(struct d2d_device *device,
     struct d2d_device_context *object;
     HRESULT hr;
 
-    if (options)
-        FIXME("Options are ignored %#x.\n", options);
-
     if (!(object = calloc(1, sizeof(*object))))
         return E_OUTOFMEMORY;
-
-    if (FAILED(hr = d2d_device_context_init(object, device, NULL, NULL)))
+    if (FAILED(hr = d2d_device_context_init(object, device, NULL, NULL, options)))
     {
         WARN("Failed to initialise device context, hr %#lx.\n", hr);
         free(object);
