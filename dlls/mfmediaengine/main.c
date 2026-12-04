@@ -41,12 +41,6 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
 
-static void termux_event_notify(struct media_engine *engine, unsigned int event,
-        DWORD_PTR param1, DWORD param2)
-{
-    WARN("termux_mf_event: %u, %lu, %lu.\n", event, (unsigned long)param1, (unsigned long)param2);
-    IMFMediaEngineNotify_EventNotify(engine->callback, event, param1, param2);
-}
 static BOOL mf_array_reserve(void **elements, size_t *capacity, size_t count, size_t size)
 {
     size_t new_capacity, max_capacity;
@@ -217,6 +211,13 @@ struct media_engine
     MFTIME termux_last_timeupdate;
     CRITICAL_SECTION cs;
 };
+
+static void termux_event_notify(struct media_engine *engine, unsigned int event,
+        DWORD_PTR param1, DWORD param2)
+{
+    WARN("termux_mf_event: %u, %lu, %lu.\n", event, (unsigned long)param1, (unsigned long)param2);
+    IMFMediaEngineNotify_EventNotify(engine->callback, event, param1, param2);
+}
 
 static void media_engine_release_video_frame_resources(struct media_engine *engine)
 {
