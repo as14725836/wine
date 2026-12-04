@@ -226,6 +226,15 @@ static double termux_forced_volume(double volume)
         return atof(value);
     return volume;
 }
+/* A frame server source whose audio track is muted by the application would
+ * end up silent on Wine even when the same build is audible on Windows. Ignore
+ * such mute requests unless explicitly allowed. */
+static BOOL termux_should_ignore_zero_volume(void)
+{
+    const char *value = getenv("WINE_MF_ALLOW_ZERO_VOLUME");
+
+    return !(value && value[0]);
+}
 
 static void media_engine_release_video_frame_resources(struct media_engine *engine)
 {
@@ -2427,9 +2436,17 @@ static HRESULT WINAPI media_engine_SetVolume(IMFMediaEngineEx *iface, double vol
         hr = MF_E_SHUTDOWN;
     else if (volume != engine->volume)
     {
-        engine->volume = volume;
-        media_engine_apply_volume(engine);
-        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE, 0, 0);
+        if (!volume && engine->mode == MEDIA_ENGINE_FRAME_SERVER_MODE
+                && termux_should_ignore_zero_volume())
+        {
+            WARN("termux_mf_probe: ignoring a request to mute the frame server stream.\n");
+        }
+        else
+        {
+            engine->volume = volume;
+            media_engine_apply_volume(engine);
+            termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE, 0, 0);
+        }
     }
     LeaveCriticalSection(&engine->cs);
 
@@ -3781,7 +3798,7 @@ static HRESULT init_media_engine(DWORD flags, IMFAttributes *attributes, struct 
             engine->mode = MEDIA_ENGINE_AUDIO_MODE;
     }
 
-    WARN("termux_mf_build: v5 frame-server patch, mode %d, hwnd %llu, format hr %#lx.\n",
+    WARN("termux_mf_build: v6 frame-server patch, mode %d, hwnd %llu, format hr %#lx.\n",
             (int)engine->mode, (unsigned long long)playback_hwnd, hr);
 
     return S_OK;
