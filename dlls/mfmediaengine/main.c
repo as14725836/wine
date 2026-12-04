@@ -41,6 +41,12 @@
 
 WINE_DEFAULT_DEBUG_CHANNEL(mfplat);
 
+static void termux_event_notify(struct media_engine *engine, unsigned int event,
+        DWORD_PTR param1, DWORD param2)
+{
+    WARN("termux_mf_event: %u, %lu, %lu.\n", event, (unsigned long)param1, (unsigned long)param2);
+    IMFMediaEngineNotify_EventNotify(engine->callback, event, param1, param2);
+}
 static BOOL mf_array_reserve(void **elements, size_t *capacity, size_t count, size_t size)
 {
     size_t new_capacity, max_capacity;
@@ -208,6 +214,7 @@ struct media_engine
             } cb;
         } d3d11;
     } video_frame;
+    MFTIME termux_last_timeupdate;
     CRITICAL_SECTION cs;
 };
 
@@ -959,7 +966,7 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
         case MEBufferingStarted:
         case MEBufferingStopped:
 
-            IMFMediaEngineNotify_EventNotify(engine->callback, event_type == MEBufferingStarted ?
+            termux_event_notify(engine, event_type == MEBufferingStarted ?
                     MF_MEDIA_ENGINE_EVENT_BUFFERINGSTARTED : MF_MEDIA_ENGINE_EVENT_BUFFERINGENDED, 0, 0);
             break;
         case MESessionTopologyStatus:
@@ -979,13 +986,14 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
 
             media_engine_get_frame_size(engine);
 
-            IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE, 0, 0);
-            IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, 0, 0);
+            termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_DURATIONCHANGE, 0, 0);
+            termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_LOADEDMETADATA, 0, 0);
 
             engine->ready_state = MF_MEDIA_ENGINE_READY_HAVE_ENOUGH_DATA;
 
-            IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_LOADEDDATA, 0, 0);
-            IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_CANPLAY, 0, 0);
+            termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_LOADEDDATA, 0, 0);
+            termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_CANPLAY, 0, 0);
+            termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_CANPLAYTHROUGH, 0, 0);
 
             if (engine->flags & FLAGS_ENGINE_SCRUBBING)
                 media_engine_set_rate(engine, FALSE, 0.0);
@@ -1001,8 +1009,8 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
             if (engine->flags & FLAGS_ENGINE_SEEKING)
             {
                 media_engine_set_flag(engine, FLAGS_ENGINE_SEEKING | FLAGS_ENGINE_IS_ENDED, FALSE);
-                IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_SEEKED, 0, 0);
-                IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, 0, 0);
+                termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_SEEKED, 0, 0);
+                termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, 0, 0);
                 if (isfinite(engine->next_seek))
                     media_engine_set_current_time(engine, engine->next_seek);
             }
@@ -1010,7 +1018,7 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
             playing_event = !(engine->flags & FLAGS_ENGINE_SCRUBBING);
             LeaveCriticalSection(&engine->cs);
             if (playing_event)
-                IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PLAYING, 0, 0);
+                termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_PLAYING, 0, 0);
             break;
         case MESessionEnded:
             EnterCriticalSection(&engine->cs);
@@ -1027,7 +1035,7 @@ static HRESULT WINAPI media_engine_session_events_Invoke(IMFAsyncCallback *iface
             }
             LeaveCriticalSection(&engine->cs);
             if (ended_event)
-                IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_ENDED, 0, 0);
+                termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_ENDED, 0, 0);
             break;
 
         case MEEndOfPresentationSegment:
@@ -1116,7 +1124,7 @@ static HRESULT WINAPI media_engine_sink_events_Invoke(IMFAsyncCallback *iface, I
     switch (event)
     {
         case MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY:
-            IMFMediaEngineNotify_EventNotify(engine->callback, event, 0, 0);
+            termux_event_notify(engine, event, 0, 0);
             break;
         default:
             ;
@@ -1536,7 +1544,7 @@ static HRESULT WINAPI media_engine_load_handler_Invoke(IMFAsyncCallback *iface, 
     }
 
     engine->network_state = MF_MEDIA_ENGINE_NETWORK_LOADING;
-    IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_LOADSTART, 0, 0);
+    termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_LOADSTART, 0, 0);
 
     WARN("termux_mf_load: mode %d, play_pending %d, pause_requested %d, autoplay_disabled %d.\n",
             (int)engine->mode, !!(engine->flags & FLAGS_ENGINE_PLAY_PENDING),
@@ -1589,7 +1597,7 @@ static HRESULT WINAPI media_engine_load_handler_Invoke(IMFAsyncCallback *iface, 
         engine->network_state = MF_MEDIA_ENGINE_NETWORK_NO_SOURCE;
         engine->error_code = MF_MEDIA_ENGINE_ERR_SRC_NOT_SUPPORTED;
         engine->extended_code = hr;
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_ERROR, engine->error_code,
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_ERROR, engine->error_code,
                 engine->extended_code);
     }
 
@@ -1751,7 +1759,7 @@ static HRESULT media_engine_set_source(struct media_engine *engine, IMFByteStrea
 
     engine->ready_state = MF_MEDIA_ENGINE_READY_HAVE_NOTHING;
 
-    IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS, 0, 0);
+    termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS, 0, 0);
 
     engine->network_state = MF_MEDIA_ENGINE_NETWORK_NO_SOURCE;
 
@@ -2019,16 +2027,16 @@ static HRESULT media_engine_set_current_time(struct media_engine *engine, double
     if (IMFMediaEngineEx_IsPaused(&engine->IMFMediaEngineEx_iface))
     {
         engine->presentation.start_position = position;
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_SEEKING, 0, 0);
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_SEEKED, 0, 0);
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, 0, 0);
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_SEEKING, 0, 0);
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_SEEKED, 0, 0);
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, 0, 0);
         return S_OK;
     }
 
     if (SUCCEEDED(hr = IMFMediaSession_Start(engine->session, &GUID_NULL, &position)))
     {
         media_engine_set_flag(engine, FLAGS_ENGINE_SEEKING, TRUE);
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_SEEKING, 0, 0);
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_SEEKING, 0, 0);
     }
 
     return hr;
@@ -2115,7 +2123,7 @@ static HRESULT WINAPI media_engine_SetDefaultPlaybackRate(IMFMediaEngineEx *ifac
     else if (engine->default_playback_rate != rate)
     {
         engine->default_playback_rate = rate;
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_RATECHANGE, 0, 0);
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_RATECHANGE, 0, 0);
     }
     LeaveCriticalSection(&engine->cs);
 
@@ -2149,7 +2157,7 @@ static HRESULT WINAPI media_engine_SetPlaybackRate(IMFMediaEngineEx *iface, doub
     else if (engine->playback_rate != rate)
     {
         engine->playback_rate = rate;
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_RATECHANGE, 0, 0);
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_RATECHANGE, 0, 0);
     }
     LeaveCriticalSection(&engine->cs);
 
@@ -2289,13 +2297,13 @@ static HRESULT WINAPI media_engine_Play(IMFMediaEngineEx *iface)
         hr = MF_E_SHUTDOWN;
     else
     {
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS, 0, 0);
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS, 0, 0);
 
         if (!(engine->flags & FLAGS_ENGINE_WAITING))
         {
             media_engine_set_flag(engine, FLAGS_ENGINE_PAUSED | FLAGS_ENGINE_IS_ENDED
                     | FLAGS_ENGINE_PAUSE_REQUESTED, FALSE);
-            IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PLAY, 0, 0);
+            termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_PLAY, 0, 0);
 
             if (!(engine->flags & (FLAGS_ENGINE_SOURCE_PENDING | FLAGS_ENGINE_SCRUBBING)))
                 media_engine_start_playback(engine);
@@ -2305,7 +2313,7 @@ static HRESULT WINAPI media_engine_Play(IMFMediaEngineEx *iface)
             media_engine_set_flag(engine, FLAGS_ENGINE_WAITING, TRUE);
         }
 
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_WAITING, 0, 0);
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_WAITING, 0, 0);
     }
 
     LeaveCriticalSection(&engine->cs);
@@ -2334,12 +2342,12 @@ static HRESULT WINAPI media_engine_Pause(IMFMediaEngineEx *iface)
                 media_engine_set_flag(engine, FLAGS_ENGINE_WAITING | FLAGS_ENGINE_IS_ENDED, FALSE);
                 media_engine_set_flag(engine, FLAGS_ENGINE_PAUSED, TRUE);
 
-                IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, 0, 0);
-                IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PAUSE, 0, 0);
+                termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, 0, 0);
+                termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_PAUSE, 0, 0);
             }
         }
 
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS, 0, 0);
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_PURGEQUEUEDEVENTS, 0, 0);
     }
 
     LeaveCriticalSection(&engine->cs);
@@ -2374,7 +2382,7 @@ static HRESULT WINAPI media_engine_SetMuted(IMFMediaEngineEx *iface, BOOL muted)
     else if (!!(engine->flags & FLAGS_ENGINE_MUTED) ^ !!muted)
     {
         media_engine_set_flag(engine, FLAGS_ENGINE_MUTED, muted);
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE, 0, 0);
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE, 0, 0);
     }
     LeaveCriticalSection(&engine->cs);
 
@@ -2409,7 +2417,7 @@ static HRESULT WINAPI media_engine_SetVolume(IMFMediaEngineEx *iface, double vol
     {
         engine->volume = volume;
         media_engine_apply_volume(engine);
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE, 0, 0);
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_VOLUMECHANGE, 0, 0);
     }
     LeaveCriticalSection(&engine->cs);
 
@@ -3032,7 +3040,7 @@ static HRESULT WINAPI media_engine_TransferVideoFrame(IMFMediaEngineEx *iface, I
 static HRESULT WINAPI media_engine_OnVideoStreamTick(IMFMediaEngineEx *iface, LONGLONG *pts)
 {
     struct media_engine *engine = impl_from_IMFMediaEngineEx(iface);
-    BOOL first_frame = FALSE;
+    BOOL first_frame = FALSE, time_update = FALSE;
     HRESULT hr;
 
     TRACE("%p, %p.\n", iface, pts);
@@ -3055,10 +3063,19 @@ static HRESULT WINAPI media_engine_OnVideoStreamTick(IMFMediaEngineEx *iface, LO
             media_engine_set_flag(engine, FLAGS_ENGINE_FIRST_FRAME, TRUE);
             first_frame = TRUE;
         }
+        if (SUCCEEDED(IMFPresentationClock_GetTime(engine->clock, &clocktime))
+                && (clocktime < engine->termux_last_timeupdate
+                    || clocktime - engine->termux_last_timeupdate >= 2500000))
+        {
+            engine->termux_last_timeupdate = clocktime;
+            time_update = !first_frame;
+        }
     }
     LeaveCriticalSection(&engine->cs);
     if (first_frame)
-        IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, 0, 0);
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY, 0, 0);
+    else if (time_update)
+        termux_event_notify(engine, MF_MEDIA_ENGINE_EVENT_TIMEUPDATE, 0, 0);
     return hr;
 }
 
@@ -3752,7 +3769,7 @@ static HRESULT init_media_engine(DWORD flags, IMFAttributes *attributes, struct 
             engine->mode = MEDIA_ENGINE_AUDIO_MODE;
     }
 
-    WARN("termux_mf_build: v3 frame-server patch, mode %d, hwnd %llu, format hr %#lx.\n",
+    WARN("termux_mf_build: v4 frame-server patch, mode %d, hwnd %llu, format hr %#lx.\n",
             (int)engine->mode, (unsigned long long)playback_hwnd, hr);
 
     return S_OK;
