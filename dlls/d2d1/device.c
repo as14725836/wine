@@ -999,14 +999,33 @@ static void STDMETHODCALLTYPE d2d_device_context_DrawGeometry(ID2D1DeviceContext
         return;
     }
 
-    if (stroke_style)
-        FIXME("Ignoring stroke style %p.\n", stroke_style);
-
     if (stroke_style_impl)
     {
-        if (stroke_style_impl->desc.transformType == D2D1_STROKE_TRANSFORM_TYPE_FIXED)
+        const D2D1_STROKE_STYLE_PROPERTIES1 *desc = &stroke_style_impl->desc;
+
+        /* Wine only supports solid outline geometry right now.  The stroke
+         * style is still meaningful for the fixed transform case, which is
+         * handled here.  The remaining properties are tracked separately so
+         * a normal/default stroke style doesn't spam FIXME on every draw. */
+        if (desc->transformType == D2D1_STROKE_TRANSFORM_TYPE_FIXED)
             stroke_width /= context->drawing_state.transform.m11;
+        else if (desc->transformType != D2D1_STROKE_TRANSFORM_TYPE_NORMAL)
+            TRACE("Ignoring stroke transform type %u.\n", (unsigned int)desc->transformType);
+
+        if (desc->dashStyle != D2D1_DASH_STYLE_SOLID || desc->dashOffset != 0.0f)
+            TRACE("Ignoring stroke dash style %u, offset %.8e.\n",
+                  (unsigned int)desc->dashStyle, desc->dashOffset);
+        if (desc->startCap != D2D1_CAP_STYLE_FLAT || desc->endCap != D2D1_CAP_STYLE_FLAT ||
+            desc->dashCap != D2D1_CAP_STYLE_FLAT)
+            TRACE("Ignoring stroke caps %u/%u/%u.\n",
+                  (unsigned int)desc->startCap, (unsigned int)desc->endCap,
+                  (unsigned int)desc->dashCap);
+        if (desc->lineJoin != D2D1_LINE_JOIN_MITER || desc->miterLimit != 10.0f)
+            TRACE("Ignoring stroke line join %u, miter limit %.8e.\n",
+                  (unsigned int)desc->lineJoin, desc->miterLimit);
     }
+    else if (stroke_style)
+        TRACE("Ignoring external stroke style %p.\n", stroke_style);
 
     d2d_device_context_draw_geometry(context, geometry_impl, brush_impl, stroke_width);
 }
