@@ -3071,6 +3071,89 @@ static WINE_MODREF *find_existing_module( HMODULE module )
 /******************************************************************************
  *	load_native_dll  (internal)
  */
+/* ===== [vpatch] Kirikiri version.dll fix, 32-bit wow64 only =====
+ * SOLUTION.md: native version.dll waits for compressed-section unpacking via
+ * Dr0-3 + VEH + PAGE_GUARD. Under WoW64 the DR writes are silently dropped, so
+ * FUN_10005860 (symbol resolve + tTVPXP3Archive vtable rewrite) never runs and
+ * the game stays Japanese.
+ *
+ * Verified fix: wait until [0x7C53D0] == 0x1FBCCB40 (unpack signature), then
+ * call FUN_10005860 directly. We do this from a small 32-bit wine thread that
+ * we spawn when version.dll is loaded and mapped (before its DllMain runs), so
+ * the guest function is executed in the correct 32-bit wow64 environment.
+ * No guest-code patching and no on-disk changes.
+ */
+#ifndef _WIN64
+struct vpatch_worker
+{
+    void *base;       /* version.dll image base (guest address) */
+    DWORD tid;
+};
+
+static DWORD CALLBACK vpatch_thread( LPVOID arg )
+{
+    struct vpatch_worker *w = arg;
+    volatile DWORD *ready = (volatile DWORD *)0x7C53D0;
+    volatile DWORD *g_eat = (volatile DWORD *)((char *)w->base + 0xF9D0);
+    void (__stdcall *resolve)(void) = (void (__stdcall *)(void))((char *)w->base + 0x5860);
+    LARGE_INTEGER delay;
+    int i;
+
+    delay.QuadPart = -100000;  /* 10 ms */
+    WARN("vpatch: worker started, base=%p ready=%p resolve=%p\n", w->base, ready, resolve);
+    for (i = 0; i < 6000; i++)  /* 60 s */
+    {
+        if (*ready == 0x1FBCCB40)
+        {
+            if (*g_eat)  /* already resolved by someone else */
+            {
+                WARN("vpatch: already resolved (g_eat=%08x), exit\n", *g_eat);
+                return 0;
+            }
+            WARN("vpatch: ready=%08x, calling FUN_10005860\n", *ready);
+            resolve();
+            WARN("vpatch: FUN_10005860 returned, g_eat=%08x\n", *g_eat);
+            return 0;
+        }
+        NtDelayExecution(FALSE, &delay);
+    }
+    WARN("vpatch: timeout waiting for unpack (ready=%08x)\n", *ready);
+    return 0;
+}
+
+static void vpatch_version_dll( WINE_MODREF *wm )
+{
+    static struct vpatch_worker worker;
+    HANDLE thread = NULL;
+    CLIENT_ID cid;
+
+    if (wm->ldr.BaseDllName.Length != 22 ||
+        memcmp(wm->ldr.BaseDllName.Buffer, L"version.dll", 11 * sizeof(WCHAR)))
+        return;
+    if (worker.base) return;  /* only once */
+
+    /* Verify this is the Kirikiri hijack dll we expect (hook bytes at RVA 0x51B3). */
+    if (memcmp((char *)wm->ldr.DllBase + 0x51B3, "\xe8\xf8\x03\x00\x00", 5))
+    {
+        WARN("vpatch: version.dll hook bytes unexpected, skip\n");
+        return;
+    }
+
+    worker.base = wm->ldr.DllBase;
+    if (RtlCreateUserThread(NtCurrentProcess(), NULL, FALSE, 0, 0, 0,
+                            (PRTL_THREAD_START_ROUTINE)vpatch_thread, &worker,
+                            &thread, &cid) != STATUS_SUCCESS)
+    {
+        WARN("vpatch: failed to create worker thread\n");
+        worker.base = NULL;
+        return;
+    }
+    WARN("vpatch: version.dll at %p: worker thread created (tid %u)\n",
+         worker.base, (unsigned)(ULONG_PTR)cid.UniqueThread);
+    NtClose(thread);
+}
+#endif
+
 static NTSTATUS load_native_dll( LPCWSTR load_path, const UNICODE_STRING *nt_name, HANDLE mapping,
                                  const SECTION_IMAGE_INFORMATION *image_info, const struct file_id *id,
                                  DWORD flags, BOOL system, BOOL redirected, WINE_MODREF** pwm )
@@ -3097,6 +3180,9 @@ static NTSTATUS load_native_dll( LPCWSTR load_path, const UNICODE_STRING *nt_nam
 #endif
     if (NT_SUCCESS(status)) status = build_module( load_path, nt_name, &module, image_info, id,
                                                    flags, system, redirected, pwm );
+#ifndef _WIN64
+    if (NT_SUCCESS(status) && *pwm) vpatch_version_dll( *pwm );
+#endif
     if (status && module) NtUnmapViewOfSection( NtCurrentProcess(), module );
     return status;
 }
