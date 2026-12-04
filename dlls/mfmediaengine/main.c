@@ -101,6 +101,7 @@ enum media_engine_flags
     FLAGS_ENGINE_PLAY_PENDING = 0x20000,
     FLAGS_ENGINE_SEEKING = 0x40000,
     FLAGS_ENGINE_SCRUBBING = 0x80000,
+    FLAGS_ENGINE_PAUSE_REQUESTED = 0x100000,
 };
 
 struct vec3
@@ -1537,12 +1538,12 @@ static HRESULT WINAPI media_engine_load_handler_Invoke(IMFAsyncCallback *iface, 
     engine->network_state = MF_MEDIA_ENGINE_NETWORK_LOADING;
     IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_LOADSTART, 0, 0);
 
-    WARN("termux_mf_load: mode %d, play_pending %d, paused %d, autoplay_disabled %d.\n",
+    WARN("termux_mf_load: mode %d, play_pending %d, pause_requested %d, autoplay_disabled %d.\n",
             (int)engine->mode, !!(engine->flags & FLAGS_ENGINE_PLAY_PENDING),
-            !!(engine->flags & FLAGS_ENGINE_PAUSED), termux_frame_server_autoplay_disabled());
+            !!(engine->flags & FLAGS_ENGINE_PAUSE_REQUESTED), termux_frame_server_autoplay_disabled());
     start_playback = engine->flags & FLAGS_ENGINE_PLAY_PENDING;
     if (!start_playback && engine->mode == MEDIA_ENGINE_FRAME_SERVER_MODE
-            && !(engine->flags & FLAGS_ENGINE_PAUSED) && !termux_frame_server_autoplay_disabled())
+            && !(engine->flags & FLAGS_ENGINE_PAUSE_REQUESTED) && !termux_frame_server_autoplay_disabled())
     {
         WARN("termux_mf_probe: frame server source loaded, starting playback implicitly.\n");
         start_playback = TRUE;
@@ -2292,7 +2293,8 @@ static HRESULT WINAPI media_engine_Play(IMFMediaEngineEx *iface)
 
         if (!(engine->flags & FLAGS_ENGINE_WAITING))
         {
-            media_engine_set_flag(engine, FLAGS_ENGINE_PAUSED | FLAGS_ENGINE_IS_ENDED, FALSE);
+            media_engine_set_flag(engine, FLAGS_ENGINE_PAUSED | FLAGS_ENGINE_IS_ENDED
+                    | FLAGS_ENGINE_PAUSE_REQUESTED, FALSE);
             IMFMediaEngineNotify_EventNotify(engine->callback, MF_MEDIA_ENGINE_EVENT_PLAY, 0, 0);
 
             if (!(engine->flags & (FLAGS_ENGINE_SOURCE_PENDING | FLAGS_ENGINE_SCRUBBING)))
@@ -2324,6 +2326,7 @@ static HRESULT WINAPI media_engine_Pause(IMFMediaEngineEx *iface)
         hr = MF_E_SHUTDOWN;
     else
     {
+        media_engine_set_flag(engine, FLAGS_ENGINE_PAUSE_REQUESTED, TRUE);
         if (!(engine->flags & FLAGS_ENGINE_PAUSED))
         {
             if (SUCCEEDED(hr = IMFMediaSession_Pause(engine->session)))
@@ -3749,7 +3752,7 @@ static HRESULT init_media_engine(DWORD flags, IMFAttributes *attributes, struct 
             engine->mode = MEDIA_ENGINE_AUDIO_MODE;
     }
 
-    WARN("termux_mf_build: v2 frame-server patch, mode %d, hwnd %llu, format hr %#lx.\n",
+    WARN("termux_mf_build: v3 frame-server patch, mode %d, hwnd %llu, format hr %#lx.\n",
             (int)engine->mode, (unsigned long long)playback_hwnd, hr);
 
     return S_OK;
