@@ -218,6 +218,14 @@ static void termux_event_notify(struct media_engine *engine, unsigned int event,
     WARN("termux_mf_event: %u, %lu, %lu.\n", event, (unsigned long)param1, (unsigned long)param2);
     IMFMediaEngineNotify_EventNotify(engine->callback, event, param1, param2);
 }
+static double termux_forced_volume(double volume)
+{
+    const char *value = getenv("WINE_MF_FORCE_VOLUME");
+
+    if (value && value[0])
+        return atof(value);
+    return volume;
+}
 
 static void media_engine_release_video_frame_resources(struct media_engine *engine)
 {
@@ -881,9 +889,12 @@ static void media_engine_apply_volume(const struct media_engine *engine)
 
     if (FAILED(hr = IMFAudioStreamVolume_GetChannelCount(as_volume, &count)))
         WARN("Failed to get channel count, hr %#lx.\n", hr);
+    WARN("termux_mf_volume: engine %.3f, applied %.3f, channels %u.\n",
+            engine->volume, termux_forced_volume(engine->volume), count);
     for (i = 0; i < count; i++)
     {
-        if (FAILED(hr = IMFAudioStreamVolume_SetChannelVolume(as_volume, i, engine->volume)))
+        if (FAILED(hr = IMFAudioStreamVolume_SetChannelVolume(as_volume, i,
+                termux_forced_volume(engine->volume))))
             WARN("Failed to set volume, hr %#lx.\n", hr);
     }
 
@@ -3770,7 +3781,7 @@ static HRESULT init_media_engine(DWORD flags, IMFAttributes *attributes, struct 
             engine->mode = MEDIA_ENGINE_AUDIO_MODE;
     }
 
-    WARN("termux_mf_build: v4 frame-server patch, mode %d, hwnd %llu, format hr %#lx.\n",
+    WARN("termux_mf_build: v5 frame-server patch, mode %d, hwnd %llu, format hr %#lx.\n",
             (int)engine->mode, (unsigned long long)playback_hwnd, hr);
 
     return S_OK;
