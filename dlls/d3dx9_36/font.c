@@ -18,6 +18,8 @@
  */
 
 
+#include <limits.h>
+
 #include "d3dx9_private.h"
 
 #include "usp10.h"
@@ -51,7 +53,8 @@ struct d3dx_font
     IDirect3DTexture9 **textures;
     unsigned int texture_count, texture_pos;
 
-    unsigned int texture_size, glyph_size, glyphs_per_texture;
+    unsigned int texture_size, glyph_size, glyphs_per_texture, mip_levels;
+    BOOL texture_dirty, texture_mapped;
 };
 
 static int glyph_rb_compare(const void *key, const struct wine_rb_entry *entry)
@@ -195,6 +198,13 @@ static HRESULT WINAPI ID3DXFontImpl_GetGlyphData(ID3DXFont *iface, UINT glyph,
     TRACE("iface %p, glyph %#x, texture %p, black_box %p, cell_inc %p.\n",
           iface, glyph, texture, black_box, cell_inc);
 
+    if (texture)
+        *texture = NULL;
+    if (black_box)
+        SetRectEmpty(black_box);
+    if (cell_inc)
+        memset(cell_inc, 0, sizeof(*cell_inc));
+
     hr = ID3DXFont_PreloadGlyphs(iface, glyph, glyph);
     if (FAILED(hr))
         return hr;
@@ -226,6 +236,7 @@ static HRESULT WINAPI ID3DXFontImpl_PreloadCharacters(ID3DXFont *iface, UINT fir
     unsigned int i, count, start, end;
     WORD *indices;
     WCHAR *chars;
+    HRESULT hr;
 
     TRACE("iface %p, first %u, last %u.\n", iface, first, last);
 
@@ -257,15 +268,17 @@ static HRESULT WINAPI ID3DXFontImpl_PreloadCharacters(ID3DXFont *iface, UINT fir
             end = indices[i];
             continue;
         }
-        ID3DXFont_PreloadGlyphs(iface, start, end);
+        if (FAILED(hr = ID3DXFont_PreloadGlyphs(iface, start, end)))
+            goto done;
         start = end = indices[i];
     }
-    ID3DXFont_PreloadGlyphs(iface, start, end);
+    hr = ID3DXFont_PreloadGlyphs(iface, start, end);
 
+done:
     free(chars);
     free(indices);
 
-    return D3D_OK;
+    return hr;
 }
 
 static uint32_t morton_decode(uint32_t x)
@@ -295,24 +308,61 @@ static uint32_t morton_decode(uint32_t x)
  * The glyphs are positioned around their baseline, which is located at y
  * position glyph_size * i + tmAscent. Concerning the x position, the glyphs
  * are centered around glyph_size * (i + 0.5). */
+static unsigned int d3dx_font_texture_size(unsigned int glyph_size)
+{
+    return glyph_size < 256 ? min(256, glyph_size * 16) : glyph_size;
+}
+
+static HRESULT d3dx_font_flush_texture(struct d3dx_font *font)
+{
+    IDirect3DTexture9 *texture;
+    HRESULT hr;
+
+    if (!font->texture_count)
+        return D3D_OK;
+
+    /* Older atlases are flushed before allocating the next one. */
+    texture = font->textures[font->texture_count - 1];
+    if (font->texture_mapped)
+    {
+        if (FAILED(hr = IDirect3DTexture9_UnlockRect(texture, 0)))
+            return hr;
+        font->texture_mapped = FALSE;
+    }
+
+    if (!font->texture_dirty)
+        return D3D_OK;
+
+    if (font->mip_levels > 1 && FAILED(hr = D3DXFilterTexture(
+            (IDirect3DBaseTexture9 *)texture, NULL, 0, D3DX_FILTER_BOX)))
+        return hr;
+
+    font->texture_dirty = FALSE;
+    return D3D_OK;
+}
+
 static HRESULT WINAPI ID3DXFontImpl_PreloadGlyphs(ID3DXFont *iface, UINT first, UINT last)
 {
     static const MAT2 mat = { {0,1}, {0,0}, {0,0}, {0,1} };
     struct d3dx_font *font = impl_from_ID3DXFont(iface);
     IDirect3DTexture9 *current_texture = NULL;
-    unsigned int size, stride, glyph, x, y;
-    struct d3dx_glyph *current_glyph;
+    unsigned int size, stride, glyph, x, y, cell_x, cell_y;
+    unsigned int glyph_width, glyph_height, new_glyph_size;
+    struct d3dx_glyph *current_glyph = NULL;
     D3DLOCKED_RECT lockrect;
     GLYPHMETRICS metrics;
-    BOOL mapped = FALSE;
+    HRESULT hr, finish_hr;
+    BYTE *buffer = NULL;
     DWORD *pixel_data;
-    BYTE *buffer;
-    HRESULT hr;
+    INT left, top;
 
     TRACE("iface %p, first %u, last %u.\n", iface, first, last);
 
     if (last < first)
         return D3D_OK;
+
+    if (FAILED(hr = d3dx_font_flush_texture(font)))
+        return hr;
 
     if (font->texture_count)
         current_texture = font->textures[font->texture_count - 1];
@@ -322,102 +372,163 @@ static HRESULT WINAPI ID3DXFontImpl_PreloadGlyphs(ID3DXFont *iface, UINT first, 
         if (wine_rb_get(&font->glyph_tree, ULongToPtr(glyph)))
             continue;
 
-        current_glyph = malloc(sizeof(*current_glyph));
+        current_glyph = calloc(1, sizeof(*current_glyph));
         if (!current_glyph)
         {
-            if (mapped)
-                IDirect3DTexture9_UnlockRect(current_texture, 0);
-            return E_OUTOFMEMORY;
+            hr = E_OUTOFMEMORY;
+            goto done;
         }
-
         current_glyph->id = glyph;
-        current_glyph->texture = NULL;
-        wine_rb_put(&font->glyph_tree, ULongToPtr(current_glyph->id), &current_glyph->entry);
 
         size = GetGlyphOutlineW(font->hdc, glyph, GGO_GLYPH_INDEX | GGO_GRAY8_BITMAP, &metrics, 0, NULL, &mat);
         if (size == GDI_ERROR)
         {
             WARN("GetGlyphOutlineW failed.\n");
-            continue;
+            goto cache_glyph;
         }
         if (!size)
-            continue;
+            goto cache_glyph;
 
         buffer = malloc(size);
         if (!buffer)
         {
-            if (mapped)
-                IDirect3DTexture9_UnlockRect(current_texture, 0);
-            return E_OUTOFMEMORY;
+            hr = E_OUTOFMEMORY;
+            goto done;
         }
 
-        GetGlyphOutlineW(font->hdc, glyph, GGO_GLYPH_INDEX | GGO_GRAY8_BITMAP, &metrics, size, buffer, &mat);
+        if (GetGlyphOutlineW(font->hdc, glyph, GGO_GLYPH_INDEX | GGO_GRAY8_BITMAP,
+                &metrics, size, buffer, &mat) == GDI_ERROR)
+        {
+            WARN("GetGlyphOutlineW failed while retrieving glyph data.\n");
+            goto cache_glyph;
+        }
+        if (!metrics.gmBlackBoxX || !metrics.gmBlackBoxY)
+            goto cache_glyph;
 
-        if (font->texture_pos == font->glyphs_per_texture)
+        if (metrics.gmBlackBoxX > INT_MAX - 3 || metrics.gmBlackBoxY > INT_MAX - 2)
+        {
+            hr = D3DXERR_INVALIDDATA;
+            goto done;
+        }
+        stride = (metrics.gmBlackBoxX + 3) & ~3;
+        if (metrics.gmBlackBoxY > size / stride)
+        {
+            hr = D3DXERR_INVALIDDATA;
+            goto done;
+        }
+
+        glyph_width = metrics.gmBlackBoxX + 2;
+        glyph_height = metrics.gmBlackBoxY + 2;
+        if (glyph_width > font->glyph_size || glyph_height > font->glyph_size)
+        {
+            new_glyph_size = make_pow2(max(glyph_width, glyph_height));
+
+            if (FAILED(hr = d3dx_font_flush_texture(font)))
+                goto cleanup;
+
+            font->glyph_size = new_glyph_size;
+            font->texture_size = d3dx_font_texture_size(new_glyph_size);
+            font->glyphs_per_texture = (font->texture_size / font->glyph_size)
+                    * (font->texture_size / font->glyph_size);
+            font->texture_pos = font->glyphs_per_texture;
+            current_texture = NULL;
+        }
+
+        if (font->texture_pos >= font->glyphs_per_texture)
         {
             unsigned int new_texture_count = font->texture_count + 1;
             IDirect3DTexture9 **new_textures;
+            IDirect3DTexture9 *new_texture;
 
-            if (mapped)
-                IDirect3DTexture9_UnlockRect(current_texture, 0);
-            mapped = FALSE;
+            if (FAILED(hr = d3dx_font_flush_texture(font)))
+                goto cleanup;
+
             new_textures = realloc(font->textures, new_texture_count * sizeof(*new_textures));
             if (!new_textures)
             {
-                free(buffer);
-                return E_OUTOFMEMORY;
+                hr = E_OUTOFMEMORY;
+                goto done;
             }
             font->textures = new_textures;
 
-            if (FAILED(hr = IDirect3DDevice9_CreateTexture(font->device, font->texture_size,
-                    font->texture_size, 0, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED,
-                    &font->textures[font->texture_count], NULL)))
+            hr = IDirect3DDevice9_CreateTexture(font->device, font->texture_size,
+                    font->texture_size, font->mip_levels, 0, D3DFMT_A8R8G8B8,
+                    D3DPOOL_MANAGED, &new_texture, NULL);
+            if (FAILED(hr))
+                goto done;
+
+            if (FAILED(hr = IDirect3DTexture9_LockRect(new_texture, 0, &lockrect, NULL, 0)))
             {
-                free(buffer);
-                return hr;
+                IDirect3DTexture9_Release(new_texture);
+                goto done;
             }
 
-            current_texture = font->textures[font->texture_count++];
+            for (y = 0; y < font->texture_size; ++y)
+            {
+                pixel_data = (DWORD *)((BYTE *)lockrect.pBits + y * lockrect.Pitch);
+                for (x = 0; x < font->texture_size; ++x)
+                    pixel_data[x] = 0x00ffffff;
+            }
+
+            /* Publish the atlas only after its initial mapping succeeds. */
+            font->textures[font->texture_count++] = new_texture;
+            current_texture = new_texture;
             font->texture_pos = 0;
+            font->texture_mapped = TRUE;
+            font->texture_dirty = TRUE;
         }
 
-        if (!mapped)
+        if (!font->texture_mapped)
         {
             if (FAILED(hr = IDirect3DTexture9_LockRect(current_texture, 0, &lockrect, NULL, 0)))
-            {
-                free(buffer);
-                return hr;
-            }
-            mapped = TRUE;
+                goto done;
+            font->texture_mapped = TRUE;
         }
 
-        x = morton_decode(font->texture_pos) * font->glyph_size;
-        y = morton_decode(font->texture_pos >> 1) * font->glyph_size;
+        cell_x = morton_decode(font->texture_pos) * font->glyph_size;
+        cell_y = morton_decode(font->texture_pos >> 1) * font->glyph_size;
 
-        current_glyph->black_box.left = x - metrics.gmptGlyphOrigin.x + font->glyph_size / 2
-                - metrics.gmBlackBoxX / 2;
-        current_glyph->black_box.top = y - metrics.gmptGlyphOrigin.y + font->metrics.tmAscent + 1;
-        current_glyph->black_box.right = current_glyph->black_box.left + metrics.gmBlackBoxX;
-        current_glyph->black_box.bottom = current_glyph->black_box.top + metrics.gmBlackBoxY;
+        left = max(0, min((INT64)font->glyph_size / 2 - metrics.gmBlackBoxX / 2
+                - metrics.gmptGlyphOrigin.x - 1, font->glyph_size - glyph_width));
+        top = max(0, min((INT64)font->metrics.tmAscent - metrics.gmptGlyphOrigin.y,
+                font->glyph_size - glyph_height));
+        left += cell_x;
+        top += cell_y;
+
+        current_glyph->black_box.left = left;
+        current_glyph->black_box.top = top;
+        current_glyph->black_box.right = left + glyph_width;
+        current_glyph->black_box.bottom = top + glyph_height;
         current_glyph->cell_inc.x = metrics.gmptGlyphOrigin.x - 1;
         current_glyph->cell_inc.y = font->metrics.tmAscent - metrics.gmptGlyphOrigin.y - 1;
         current_glyph->texture = current_texture;
 
-        pixel_data = lockrect.pBits;
-        stride = (metrics.gmBlackBoxX + 3) & ~3;
         for (y = 0; y < metrics.gmBlackBoxY; ++y)
+        {
+            pixel_data = (DWORD *)((BYTE *)lockrect.pBits + (top + 1 + y) * lockrect.Pitch) + left + 1;
             for (x = 0; x < metrics.gmBlackBoxX; ++x)
-                pixel_data[(current_glyph->black_box.top + y) * lockrect.Pitch / 4
-                        + current_glyph->black_box.left + x] =
-                        (buffer[y * stride + x] * 255 / 64 << 24) | 0x00ffffffu;
-
-        free(buffer);
+                pixel_data[x] = ((DWORD)buffer[y * stride + x] * 255 / 64 << 24) | 0x00ffffff;
+        }
         ++font->texture_pos;
-    }
-    if (mapped)
-        IDirect3DTexture9_UnlockRect(current_texture, 0);
+        font->texture_dirty = TRUE;
 
-    return D3D_OK;
+cache_glyph:
+        free(buffer);
+        buffer = NULL;
+        wine_rb_put(&font->glyph_tree, ULongToPtr(current_glyph->id), &current_glyph->entry);
+        current_glyph = NULL;
+    }
+
+    hr = D3D_OK;
+
+done:
+    finish_hr = d3dx_font_flush_texture(font);
+    if (SUCCEEDED(hr))
+        hr = finish_hr;
+cleanup:
+    free(buffer);
+    free(current_glyph);
+    return hr;
 }
 
 static HRESULT WINAPI ID3DXFontImpl_PreloadTextA(ID3DXFont *iface, const char *string, INT count)
@@ -453,6 +564,7 @@ static HRESULT WINAPI ID3DXFontImpl_PreloadTextW(ID3DXFont *iface, const WCHAR *
 {
     struct d3dx_font *font = impl_from_ID3DXFont(iface);
     WORD *indices;
+    HRESULT hr;
     int i;
 
     TRACE("iface %p, string %s, count %d.\n", iface, debugstr_wn(string, count), count);
@@ -472,12 +584,16 @@ static HRESULT WINAPI ID3DXFontImpl_PreloadTextW(ID3DXFont *iface, const WCHAR *
 
     GetGlyphIndicesW(font->hdc, string, count, indices, 0);
 
+    hr = D3D_OK;
     for (i = 0; i < count; ++i)
-        ID3DXFont_PreloadGlyphs(iface, indices[i], indices[i]);
+    {
+        if (FAILED(hr = ID3DXFont_PreloadGlyphs(iface, indices[i], indices[i])))
+            break;
+    }
 
     free(indices);
 
-    return D3D_OK;
+    return hr;
 }
 
 static INT WINAPI ID3DXFontImpl_DrawTextA(ID3DXFont *iface, ID3DXSprite *sprite,
@@ -653,6 +769,7 @@ static INT WINAPI ID3DXFontImpl_DrawTextW(ID3DXFont *iface, ID3DXSprite *sprite,
     struct d3dx_font *font = impl_from_ID3DXFont(iface);
     int lh, x, y, width, top, ret = 0;
     ID3DXSprite *target = sprite;
+    BOOL sprite_begun = FALSE;
     unsigned int count;
     RECT r = {0};
     WCHAR *line;
@@ -711,8 +828,17 @@ static INT WINAPI ID3DXFontImpl_DrawTextW(ID3DXFont *iface, ID3DXSprite *sprite,
 
     if (!sprite)
     {
-        D3DXCreateSprite(font->device, &target);
-        ID3DXSprite_Begin(target, 0);
+        if (FAILED(hr = D3DXCreateSprite(font->device, &target)))
+        {
+            ret = 0;
+            goto cleanup;
+        }
+        if (FAILED(hr = ID3DXSprite_Begin(target, 0)))
+        {
+            ret = 0;
+            goto cleanup;
+        }
+        sprite_begun = TRUE;
     }
 
     while (string)
@@ -734,12 +860,16 @@ static INT WINAPI ID3DXFontImpl_DrawTextW(ID3DXFont *iface, ID3DXSprite *sprite,
 
         results.lpCaretPos = malloc(line_len * sizeof(*results.lpCaretPos));
         if (!results.lpCaretPos)
+        {
+            ret = 0;
             goto cleanup;
+        }
 
         results.lpGlyphs = malloc(line_len * sizeof(*results.lpGlyphs));
         if (!results.lpGlyphs)
         {
             free(results.lpCaretPos);
+            ret = 0;
             goto cleanup;
         }
 
@@ -747,12 +877,19 @@ static INT WINAPI ID3DXFontImpl_DrawTextW(ID3DXFont *iface, ID3DXSprite *sprite,
 
         for (i = 0; i < results.nGlyphs; ++i)
         {
-            IDirect3DTexture9 *texture;
+            IDirect3DTexture9 *texture = NULL;
             D3DXVECTOR3 pos;
             POINT cell_inc;
             RECT black_box;
 
-            ID3DXFont_GetGlyphData(iface, results.lpGlyphs[i], &texture, &black_box, &cell_inc);
+            hr = ID3DXFont_GetGlyphData(iface, results.lpGlyphs[i], &texture, &black_box, &cell_inc);
+            if (FAILED(hr))
+            {
+                free(results.lpCaretPos);
+                free(results.lpGlyphs);
+                ret = 0;
+                goto cleanup;
+            }
 
             if (!texture)
                 continue;
@@ -782,6 +919,7 @@ static INT WINAPI ID3DXFontImpl_DrawTextW(ID3DXFont *iface, ID3DXSprite *sprite,
             {
                 free(results.lpCaretPos);
                 free(results.lpGlyphs);
+                ret = 0;
                 goto cleanup;
             }
         }
@@ -797,9 +935,10 @@ static INT WINAPI ID3DXFontImpl_DrawTextW(ID3DXFont *iface, ID3DXSprite *sprite,
     ret = y - top;
 
 cleanup:
-    if (target != sprite)
+    if (target && target != sprite)
     {
-        ID3DXSprite_End(target);
+        if (sprite_begun && FAILED(ID3DXSprite_End(target)))
+            ret = 0;
         ID3DXSprite_Release(target);
     }
 
@@ -971,13 +1110,12 @@ HRESULT WINAPI D3DXCreateFontIndirectW(IDirect3DDevice9 *device, const D3DXFONT_
     }
 
     object->glyph_size = make_pow2(object->metrics.tmHeight);
-
-    object->texture_size = object->glyph_size;
-    if (object->glyph_size < 256)
-        object->texture_size = min(256, object->texture_size * 16);
-
-    object->glyphs_per_texture = object->texture_size * object->texture_size
-            / (object->glyph_size * object->glyph_size);
+    object->texture_size = d3dx_font_texture_size(object->glyph_size);
+    object->mip_levels = desc->MipLevels ? min(desc->MipLevels,
+            d3dx_get_max_mip_levels_for_size(object->texture_size, object->texture_size, 1))
+            : d3dx_get_max_mip_levels_for_size(object->glyph_size, object->glyph_size, 1);
+    object->glyphs_per_texture = (object->texture_size / object->glyph_size)
+            * (object->texture_size / object->glyph_size);
     object->texture_pos = object->glyphs_per_texture;
 
     IDirect3DDevice9_AddRef(device);
