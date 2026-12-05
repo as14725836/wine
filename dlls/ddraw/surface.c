@@ -77,6 +77,8 @@ HRESULT ddraw_surface_update_frontbuffer(struct ddraw_surface *surface,
     struct ddraw *ddraw = surface->ddraw;
     HDC surface_dc, screen_dc;
     HWND dest_window = NULL;
+    const char *frontblt;
+    BOOL present;
     int x, y, w, h;
     HRESULT hr;
     BOOL ret;
@@ -157,33 +159,37 @@ HRESULT ddraw_surface_update_frontbuffer(struct ddraw_surface *surface,
         if (read)
             return DD_OK;
 
-        /* When present is forced for Blt()-to-primary paths, the data must go
-         * into the back buffer: swapchain_gl_present() -> swapchain_blit()
-         * always reads back_buffers[0], not the front buffer. Writing to the
-         * front buffer while presenting would display an empty back buffer
-         * and produce a black screen. */
-        if (swap_interval || getenv("WINED3D_DDRAW_PRESENT_FRONTBLT"))
+        /* Non-flipping primary surfaces are updated by Blt() or Unlock(), so
+         * there is no later Flip() to present them. Front-buffer GL drawing
+         * alone is not sufficient on drivers which only display swapped
+         * buffers. Keep the override for applications with a flip chain. */
+        frontblt = getenv("WINED3D_DDRAW_PRESENT_FRONTBLT");
+        present = swap_interval || (frontblt ? !strcmp(frontblt, "1")
+                : !(surface->surface_desc.ddsCaps.dwCaps & DDSCAPS_FLIP));
+
+        if (present)
+        {
             dst_texture = wined3d_swapchain_get_back_buffer(ddraw->wined3d_swapchain, 0);
+            /* The internal swapchain uses DISCARD. Rebuild the complete frame
+             * from the retained primary surface before presenting, including
+             * pixels outside the application's most recent update rectangle. */
+            if (!swap_interval)
+            {
+                SetRect(&r, 0, 0, surface->surface_desc.dwWidth, surface->surface_desc.dwHeight);
+                rect = &r;
+            }
+        }
         else
             dst_texture = wined3d_swapchain_get_front_buffer(ddraw->wined3d_swapchain);
 
-        if (SUCCEEDED(hr = wined3d_device_context_blt(ddraw->immediate_context, dst_texture, 0, rect,
+        hr = wined3d_device_context_blt(ddraw->immediate_context, dst_texture, 0, rect,
                 ddraw_surface_get_any_texture(surface, DDRAW_SURFACE_READ), surface->sub_resource_idx, rect, 0,
-                NULL, WINED3D_TEXF_POINT)) && swap_interval)
+                NULL, WINED3D_TEXF_POINT);
+        if (SUCCEEDED(hr) && present)
         {
             hr = wined3d_swapchain_present(ddraw->wined3d_swapchain, rect, rect, NULL, swap_interval, 0);
-            ddraw->flags |= DDRAW_SWAPPED;
-        }
-        else if (SUCCEEDED(hr) && !swap_interval && getenv("WINED3D_DDRAW_PRESENT_FRONTBLT"))
-        {
-            /* Applications that Blt() to the primary surface instead of Flip()
-             * reach this path with swap_interval == 0. The contents end up in
-             * the GL front buffer, but nothing ever swaps it to the window, so
-             * the screen stays black while audio keeps playing. Present the
-             * front buffer once so the blitted region actually reaches the
-             * screen. Opt-in, since presenting here changes the flip cadence
-             * for applications that do call Flip() as well. */
-            hr = wined3d_swapchain_present(ddraw->wined3d_swapchain, rect, rect, NULL, 0, 0);
+            if (SUCCEEDED(hr))
+                ddraw->flags |= DDRAW_SWAPPED;
         }
         return hr;
     }
