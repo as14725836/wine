@@ -1927,6 +1927,16 @@ static HRESULT get_raw_media_type(struct wg_format *format, unsigned int index, 
         WG_VIDEO_FORMAT_RGB15,
     };
 
+    /* Some games use a custom DirectShow renderer that only accepts YUY2. When
+     * the decoder reports I420 as its native format, downstream connects to
+     * I420 and the renderer shows black. Allow forcing the very first media
+     * type to YUY2 so the connection, and thus wg_parser_stream_enable(), uses
+     * the YUY2 path instead. Off by default; opt in with WINE_GST_FORCE_YUY2=1. */
+    if (getenv("WINE_GST_FORCE_YUY2") && !index
+            && format->major_type == WG_MAJOR_TYPE_VIDEO
+            && format->u.video.format == WG_VIDEO_FORMAT_I420)
+        format->u.video.format = WG_VIDEO_FORMAT_YUY2;
+
     memset(mt, 0, sizeof(AM_MEDIA_TYPE));
 
     if (amt_from_wg_format(mt, format, false))
