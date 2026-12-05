@@ -27,8 +27,6 @@
 #include "wined3d_private.h"
 #include "wined3d_gl.h"
 
-#include <stdlib.h>
-
 WINE_DEFAULT_DEBUG_CHANNEL(d3d);
 WINE_DECLARE_DEBUG_CHANNEL(d3d_perf);
 WINE_DECLARE_DEBUG_CHANNEL(d3d_sync);
@@ -2589,6 +2587,7 @@ void wined3d_context_gl_wait_command_fence(struct wined3d_context_gl *context_gl
     struct wined3d_device_gl *device_gl = wined3d_device_gl(context_gl->c.device);
     enum wined3d_fence_result ret;
     SIZE_T i;
+
     if (id <= device_gl->completed_fence_id
             || id > device_gl->current_fence_id) /* In case the fence ID wrapped. */
         return;
@@ -2597,18 +2596,9 @@ void wined3d_context_gl_wait_command_fence(struct wined3d_context_gl *context_gl
     {
         if (context_gl->submitted.fences[i].id != id)
             continue;
+
         if ((ret = wined3d_fence_wait(context_gl->submitted.fences[i].fence, &device_gl->d)) != WINED3D_FENCE_OK)
-        {
             ERR("Failed to wait for command fence with id 0x%s, ret %#x.\n", wine_dbgstr_longlong(id), ret);
-            /* Some GL drivers, notably zink, may return GL_TIMEOUT_EXPIRED from
-             * glClientWaitSync while the GPU work is still in flight. Without a
-             * hard sync here the command buffers and textures backing this fence
-             * can be recycled while the GPU is still reading them, which shows up
-             * as missing or black frames. Fall back to a blocking glFinish in that
-             * case. WINE_D3D_NO_FENCE_FINISH=1 restores the old behaviour. */
-            if (!getenv("WINE_D3D_NO_FENCE_FINISH"))
-                context_gl->gl_info->gl_ops.gl.p_glFinish();
-        }
         wined3d_context_gl_cleanup_resources(context_gl);
         return;
     }
