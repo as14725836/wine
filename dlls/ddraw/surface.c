@@ -169,6 +169,17 @@ HRESULT ddraw_surface_update_frontbuffer(struct ddraw_surface *surface,
             hr = wined3d_swapchain_present(ddraw->wined3d_swapchain, rect, rect, NULL, swap_interval, 0);
             ddraw->flags |= DDRAW_SWAPPED;
         }
+        else if (SUCCEEDED(hr) && !swap_interval && getenv("WINED3D_DDRAW_PRESENT_FRONTBLT"))
+        {
+            /* Applications that Blt() to the primary surface instead of Flip()
+             * reach this path with swap_interval == 0. The contents end up in
+             * the GL front buffer, but nothing ever swaps it to the window, so
+             * the screen stays black while audio keeps playing. Present the
+             * front buffer once so the blitted region actually reaches the
+             * screen. Opt-in, since presenting here changes the flip cadence
+             * for applications that do call Flip() as well. */
+            hr = wined3d_swapchain_present(ddraw->wined3d_swapchain, rect, rect, NULL, 0, 0);
+        }
         return hr;
     }
 
