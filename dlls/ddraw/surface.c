@@ -157,7 +157,12 @@ HRESULT ddraw_surface_update_frontbuffer(struct ddraw_surface *surface,
         if (read)
             return DD_OK;
 
-        if (swap_interval)
+        /* When present is forced for Blt()-to-primary paths, the data must go
+         * into the back buffer: swapchain_gl_present() -> swapchain_blit()
+         * always reads back_buffers[0], not the front buffer. Writing to the
+         * front buffer while presenting would display an empty back buffer
+         * and produce a black screen. */
+        if (swap_interval || getenv("WINED3D_DDRAW_PRESENT_FRONTBLT"))
             dst_texture = wined3d_swapchain_get_back_buffer(ddraw->wined3d_swapchain, 0);
         else
             dst_texture = wined3d_swapchain_get_front_buffer(ddraw->wined3d_swapchain);
